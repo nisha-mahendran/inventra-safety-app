@@ -40,7 +40,7 @@ Supabase persistence.
 - [x] Load realistic demo data when Supabase is not configured.
 - [x] Test persistence with mocked Supabase and verify the unconfigured demo
       path still works.
-- [ ] Commit and push the working database-backed flow to `main`.
+- [x] Commit and push the working database-backed flow to `main`.
 
 **Done when:** an incident can be stored and retrieved, and the demo remains
 usable without Supabase credentials.
