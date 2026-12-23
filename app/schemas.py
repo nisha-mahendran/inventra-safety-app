@@ -47,3 +47,18 @@ class IncidentResponse(StrictModel):
     alert: AlertReceipt
     risk_assessment: RiskAssessment
     risk_assessment_source: Literal["gemini", "fallback"]
+
+
+class IncidentEvent(StrictModel):
+    id: UUID
+    event_type: Literal["timer", "location", "button"]
+    occurred_at: datetime
+    data: dict[str, str | float]
+
+
+class IncidentRecord(StrictModel):
+    incident_id: UUID
+    created_at: datetime
+    status: Literal["queued"]
+    events: list[IncidentEvent]
+    risk_assessment: RiskAssessment | None = None

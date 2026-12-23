@@ -1,10 +1,12 @@
 from pathlib import Path
+from uuid import UUID
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.schemas import IncidentRequest, IncidentResponse
+from app.schemas import IncidentRecord, IncidentRequest, IncidentResponse
+from app.services.db_service import get_incident
 from app.services.logic import process_incident
 
 
@@ -27,3 +29,11 @@ def health() -> dict[str, str]:
 @app.post("/api/incidents", response_model=IncidentResponse)
 def create_incident(incident: IncidentRequest) -> IncidentResponse:
     return process_incident(incident)
+
+
+@app.get("/api/incidents/{incident_id}", response_model=IncidentRecord)
+def read_incident(incident_id: UUID) -> IncidentRecord:
+    record = get_incident(incident_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    return record

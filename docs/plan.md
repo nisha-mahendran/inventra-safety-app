@@ -35,15 +35,17 @@ Supabase persistence.
 
 ## Milestone 3 — Supabase and demo fallback (60 min)
 
-- [ ] Add the minimal incident, event, and contact records needed for the MVP.
-- [ ] Implement Supabase reads/writes in the service layer, not in HTTP routes.
-- [ ] Load realistic demo data when Supabase is not configured.
-- [ ] Test persistence with mocked Supabase and verify the unconfigured demo
+- [x] Add the minimal incident, event, and contact records needed for the MVP.
+- [x] Implement Supabase reads/writes in the service layer, not in HTTP routes.
+- [x] Load realistic demo data when Supabase is not configured.
+- [x] Test persistence with mocked Supabase and verify the unconfigured demo
       path still works.
 - [ ] Commit and push the working database-backed flow to `main`.
 
 **Done when:** an incident can be stored and retrieved, and the demo remains
 usable without Supabase credentials.
+Apply `supabase/schema.sql` in the Supabase SQL editor and set
+`SUPABASE_URL` plus `SUPABASE_SERVICE_ROLE_KEY` to enable database storage.
 
 ## Milestone 4 — Demo access and basic alert delivery (60 min)
 

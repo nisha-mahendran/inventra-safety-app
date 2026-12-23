@@ -1,0 +1,61 @@
+{
+  "contacts": [
+    {
+      "id": "c8052490-d3db-4b44-85ce-a15050d80c24",
+      "display_name": "Maya Patel",
+      "relationship": "Sister",
+      "priority": 1,
+      "telegram_chat_id": null,
+      "enabled": true
+    },
+    {
+      "id": "0af1bf05-0eb0-474d-bba5-c4fa713e8545",
+      "display_name": "Asha Rao",
+      "relationship": "Friend",
+      "priority": 2,
+      "telegram_chat_id": null,
+      "enabled": true
+    }
+  ],
+  "incidents": [
+    {
+      "incident_id": "574906f2-bca3-465f-ad0a-c74cf60d48cb",
+      "created_at": "2026-12-23T10:00:00Z",
+      "status": "queued",
+      "events": [
+        {
+          "id": "0db3c73a-c33d-46c4-8e14-5d57c646b9c6",
+          "event_type": "timer",
+          "occurred_at": "2026-12-23T09:59:00Z",
+          "data": {
+            "event": "missed"
+          }
+        },
+        {
+          "id": "4e76b6cd-f573-4f78-b626-0c28a874dd4f",
+          "event_type": "location",
+          "occurred_at": "2026-12-23T10:00:00Z",
+          "data": {
+            "latitude": 37.7749,
+            "longitude": -122.4194
+          }
+        },
+        {
+          "id": "805bcf0b-fb9d-41ba-89cc-9856c818cd79",
+          "event_type": "button",
+          "occurred_at": "2026-12-23T10:00:00Z",
+          "data": {
+            "button": "sos"
+          }
+        }
+      ],
+      "risk_assessment": {
+        "risk_level": "high",
+        "reasons": [
+          "A missed check-in and an SOS press were recorded."
+        ],
+        "next_action": "Contact the user and follow the emergency plan."
+      }
+    }
+  ]
+}
