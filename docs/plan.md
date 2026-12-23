@@ -8,7 +8,7 @@ demo preparation, and buffer—not new features.
 - [x] Create the smallest FastAPI app and serve the frontend shell.
 - [x] Add `GET /health`; verify it returns HTTP 200 and a simple healthy response.
 - [x] Add a smoke test for `/health`.
-- [ ] Deploy to Vercel; verify the deployed `/health` endpoint and app page.
+- [x] Deploy to Vercel; verify the deployed `/health` endpoint and app page.
 - [x] Commit and push the working skeleton to `main`.
 
 **Done when:** the app is deployed, `/health` passes locally and on Vercel, and the milestone is committed.
