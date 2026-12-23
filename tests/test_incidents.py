@@ -9,7 +9,13 @@ from pydantic import ValidationError
 
 from app import main
 from app.config import Settings
-from app.schemas import ContactRecord, IncidentRequest, IncidentRecord, RiskAssessment
+from app.schemas import (
+    ContactRecord,
+    IncidentRequest,
+    IncidentRecord,
+    LocationSnapshot,
+    RiskAssessment,
+)
 from app.services import db_service, gemini_service, logic
 
 
@@ -188,6 +194,77 @@ def test_demo_incident_can_be_created_and_retrieved(
     assert record is not None
     assert len(record.events) == 3
     assert record.risk_assessment == assessment
+
+
+def test_location_can_be_added_to_an_active_incident_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        db_service,
+        "get_settings",
+        lambda: Settings(supabase_url=None, supabase_service_role_key=None),
+    )
+    receipt = db_service.create_queued_incident(
+        IncidentRequest(
+            button_presses=[
+                {"button": "sos", "occurred_at": "2026-12-23T10:00:00Z"}
+            ]
+        )
+    )
+    location = LocationSnapshot(
+        latitude=37.7749,
+        longitude=-122.4194,
+        captured_at="2026-12-23T10:00:01Z",
+    )
+    client = TestClient(main.app)
+    token = client.post("/api/demo/session").json()["access_token"]
+
+    response = client.post(
+        f"/api/incidents/{receipt.incident_id}/location",
+        json=location.model_dump(mode="json"),
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 200
+    record = db_service.get_incident(receipt.incident_id)
+    assert record is not None
+    location_event = next(event for event in record.events if event.event_type == "location")
+    assert location_event.data == {
+        "latitude": location.latitude,
+        "longitude": location.longitude,
+    }
+    incident_for_assessment = logic._include_latest_location(
+        receipt.incident_id,
+        IncidentRequest(
+            button_presses=[
+                {"button": "sos", "occurred_at": "2026-12-23T10:00:00Z"}
+            ]
+        ),
+    )
+    assert incident_for_assessment.location == location
+
+    db_service._demo_incidents[receipt.incident_id] = record.model_copy(
+        update={"status": "cancelled"}
+    )
+    response = client.post(
+        f"/api/incidents/{receipt.incident_id}/location",
+        json=location.model_dump(mode="json"),
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 409
+
+
+def test_location_update_requires_demo_user() -> None:
+    response = TestClient(main.app).post(
+        "/api/incidents/574906f2-bca3-465f-ad0a-c74cf60d48cb/location",
+        json={
+            "latitude": 37.7749,
+            "longitude": -122.4194,
+            "captured_at": "2026-12-23T10:00:00Z",
+        },
+    )
+
+    assert response.status_code == 401
 
 
 def test_supabase_incident_and_events_are_persisted_and_retrieved(
@@ -436,7 +513,18 @@ def test_background_dispatch_sends_location_and_contact_link(
     )
     monkeypatch.setattr(db_service, "get_first_enabled_contact", lambda: contact)
     monkeypatch.setattr(db_service, "get_contacts", lambda: [contact])
-    receipt = db_service.create_queued_incident(_sample_incident())
+    incident = IncidentRequest(
+        button_presses=[
+            {"button": "sos", "occurred_at": "2026-12-23T10:00:00Z"}
+        ]
+    )
+    receipt = db_service.create_queued_incident(incident)
+    late_location = LocationSnapshot(
+        latitude=40.7128,
+        longitude=-74.006,
+        captured_at="2026-12-23T10:00:01Z",
+    )
+    assert db_service.add_incident_location(receipt.incident_id, late_location)
     record = db_service.get_incident(receipt.incident_id)
     db_service._demo_incidents[receipt.incident_id] = record.model_copy(
         update={"cancel_deadline": record.created_at}
@@ -454,26 +542,31 @@ def test_background_dispatch_sends_location_and_contact_link(
         )
 
     monkeypatch.setattr(logic, "send_alert", fake_send_alert)
-    monkeypatch.setattr(
-        logic,
-        "assess_risk",
-        lambda _: (
+    assessed: dict[str, IncidentRequest] = {}
+
+    def fake_assess_risk(
+        incident_to_assess: IncidentRequest,
+    ) -> tuple[RiskAssessment, str]:
+        assessed["incident"] = incident_to_assess
+        return (
             RiskAssessment(
                 risk_level="high",
                 reasons=["An SOS was recorded."],
                 next_action="Contact the user.",
             ),
             "fallback",
-        ),
-    )
+        )
 
-    asyncio.run(logic.complete_queued_incident(receipt.incident_id, _sample_incident()))
+    monkeypatch.setattr(logic, "assess_risk", fake_assess_risk)
+
+    asyncio.run(logic.complete_queued_incident(receipt.incident_id, incident))
 
     assert sent["bot_token"] == "test-token"
     assert sent["chat_id"] == "12345"
     assert str(receipt.incident_id) in sent["message"]
-    assert "37.7749, -122.4194" in sent["message"]
+    assert "40.7128, -74.006" in sent["message"]
     assert f"https://demo.example/contact/{receipt.incident_id}#token=" in sent["message"]
+    assert assessed["incident"].location == late_location
     assert db_service.get_incident(receipt.incident_id).status == "delivered"
     assert db_service.get_incident(receipt.incident_id).risk_assessment is not None
 

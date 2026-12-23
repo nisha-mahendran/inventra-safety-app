@@ -5,7 +5,7 @@ from urllib.parse import quote
 from uuid import UUID
 
 from app.config import get_settings
-from app.schemas import IncidentRequest, IncidentResponse
+from app.schemas import IncidentRequest, IncidentResponse, LocationSnapshot
 from app.services import db_service
 from app.services.gemini_service import assess_risk
 from app.services.telegram_service import TelegramDeliveryError, send_alert
@@ -32,6 +32,7 @@ async def complete_queued_incident(
     if not db_service.claim_alert_dispatch(incident_id):
         return
 
+    incident = _include_latest_location(incident_id, incident)
     contact = db_service.get_first_enabled_contact()
     if contact is None or contact.telegram_chat_id is None:
         db_service.set_incident_status(incident_id, "failed")
@@ -71,6 +72,24 @@ async def complete_queued_incident(
 
     assessment, source = assess_risk(incident)
     db_service.save_risk_assessment(incident_id, assessment, source)
+
+
+def _include_latest_location(
+    incident_id: UUID, incident: IncidentRequest
+) -> IncidentRequest:
+    record = db_service.get_incident(incident_id)
+    location_events = (
+        [event for event in record.events if event.event_type == "location"]
+        if record is not None
+        else []
+    )
+    if not location_events:
+        return incident
+    latest = max(location_events, key=lambda event: event.occurred_at)
+    location = LocationSnapshot.model_validate(
+        {**latest.data, "captured_at": latest.occurred_at}
+    )
+    return incident.model_copy(update={"location": location})
 
 
 def _alert_message(

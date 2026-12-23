@@ -1,27 +1,156 @@
-const form = document.querySelector("#incident-form");
-const incidentData = document.querySelector("#incident-data");
-const submitButton = document.querySelector("#submit-button");
-const cancelButton = document.querySelector("#cancel-button");
+const display = document.querySelector("#display");
+const expressionDisplay = document.querySelector("#expression");
 const statusMessage = document.querySelector("#status");
-const result = document.querySelector("#result");
+const settingsPanel = document.querySelector("#settings-panel");
+const contactsStatus = document.querySelector("#contacts-status");
+const contactList = document.querySelector("#contact-list");
+const incidentStatus = document.querySelector("#incident-status");
+const riskAssessment = document.querySelector("#risk-assessment");
 
-const occurredAt = new Date().toISOString();
-incidentData.value = JSON.stringify(
-  {
-    timer_events: [{ event: "started", occurred_at: occurredAt }],
-    location: {
-      latitude: 37.7749,
-      longitude: -122.4194,
-      captured_at: occurredAt,
-    },
-    button_presses: [{ button: "sos", occurred_at: occurredAt }],
-  },
-  null,
-  2,
-);
+const codes = {
+  sos: "2580",
+  cancel: "1357",
+  duress: "9999",
+  pin: "1234",
+};
+
+let expression = "0";
+let freshResult = false;
+let demoToken;
+let currentIncidentId;
+
+function renderDisplay(value = expression) {
+  display.textContent = value;
+  expressionDisplay.textContent =
+    value === "0" ? "" : value.replace(/\*/g, "×").replace(/\//g, "÷");
+}
+
+function setStatus(message, isError = false) {
+  statusMessage.textContent = message;
+  statusMessage.dataset.error = String(isError);
+}
+
+function tokenize(source) {
+  const tokens = source.match(/\d*\.?\d+|[+\-*/]/g) ?? [];
+  if (tokens.join("") !== source || tokens.length === 0) {
+    throw new Error("Enter a valid calculation.");
+  }
+  return tokens;
+}
+
+function calculate(source) {
+  const tokens = tokenize(source);
+  let position = 0;
+
+  function parseFactor() {
+    const token = tokens[position];
+    if (token === "+" || token === "-") {
+      position += 1;
+      const value = parseFactor();
+      return token === "-" ? -value : value;
+    }
+    if (token === undefined || !/^\d*\.?\d+$/.test(token)) {
+      throw new Error("Enter a valid calculation.");
+    }
+    position += 1;
+    return Number(token);
+  }
+
+  function parseTerm() {
+    let value = parseFactor();
+    while (tokens[position] === "*" || tokens[position] === "/") {
+      const operator = tokens[position];
+      position += 1;
+      const right = parseFactor();
+      value = operator === "*" ? value * right : value / right;
+    }
+    return value;
+  }
+
+  function parseExpression() {
+    let value = parseTerm();
+    while (tokens[position] === "+" || tokens[position] === "-") {
+      const operator = tokens[position];
+      position += 1;
+      const right = parseTerm();
+      value = operator === "+" ? value + right : value - right;
+    }
+    return value;
+  }
+
+  const result = parseExpression();
+  if (position !== tokens.length || !Number.isFinite(result)) {
+    throw new Error("This calculation is not defined.");
+  }
+  return Number(result.toPrecision(10)).toString();
+}
+
+function appendDigit(digit) {
+  if (freshResult) {
+    expression = digit === "." ? "0." : digit;
+    freshResult = false;
+  } else if (digit === ".") {
+    const currentNumber = expression.split(/[+\-*/]/).pop() ?? "";
+    if (!currentNumber.includes(".")) {
+      expression += currentNumber === "" ? "0." : ".";
+    }
+  } else {
+    expression = expression === "0" ? digit : expression + digit;
+  }
+  renderDisplay();
+}
+
+function appendOperator(operator) {
+  if (freshResult) {
+    freshResult = false;
+  }
+  if (/[+\-*/]$/.test(expression)) {
+    expression = expression.slice(0, -1) + operator;
+  } else if (/\d$/.test(expression)) {
+    expression += operator;
+  }
+  renderDisplay();
+}
+
+function clearCalculator() {
+  expression = "0";
+  freshResult = false;
+  setStatus("");
+  renderDisplay();
+}
+
+function backspace() {
+  if (freshResult) {
+    clearCalculator();
+    return;
+  }
+  expression = expression.slice(0, -1) || "0";
+  renderDisplay();
+}
+
+function changeSign() {
+  if (/[+\-*/]/.test(expression)) {
+    return;
+  }
+  expression = expression.startsWith("-") ? expression.slice(1) : `-${expression}`;
+  renderDisplay();
+}
+
+function applyPercent() {
+  const match = expression.match(/(\d*\.?\d+)$/);
+  if (match) {
+    expression = expression.slice(0, -match[1].length) + String(Number(match[1]) / 100);
+    renderDisplay();
+  }
+}
 
 async function readError(response) {
-  const body = await response.json();
+  let body;
+  try {
+    body = await response.json();
+  } catch {
+    return "The request could not be completed.";
+  }
   const detail = body.detail;
   return Array.isArray(detail)
     ? detail.map((issue) => `${issue.loc.join(".")}: ${issue.msg}`).join("; ")
@@ -31,113 +160,253 @@ async function readError(response) {
 }
 
 async function getDemoToken() {
+  if (demoToken) {
+    return demoToken;
+  }
   const response = await fetch("/api/demo/session", { method: "POST" });
   if (!response.ok) {
     throw new Error(await readError(response));
   }
-  return (await response.json()).access_token;
+  demoToken = (await response.json()).access_token;
+  return demoToken;
+}
+
+function showLocationError(message) {
+  const detail = message ? ` (${message})` : "";
+  setStatus(`Alert queued without location. Allow location access and try again${detail}.`, true);
+  incidentStatus.textContent = "Alert queued; location could not be shared.";
+}
+
+async function saveLocation(incidentId, token, position) {
+  if (currentIncidentId !== incidentId) {
+    return;
+  }
+  const response = await fetch(`/api/incidents/${incidentId}/location`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      latitude: position.coords.latitude,
+      longitude: position.coords.longitude,
+      captured_at: new Date(position.timestamp).toISOString(),
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  setStatus("Calculation complete.");
+  incidentStatus.textContent = "Location shared with trusted contacts.";
+}
+
+function requestIncidentLocation(incidentId, token) {
+  if (!navigator.geolocation) {
+    showLocationError("This browser does not support location");
+    return;
+  }
+  setStatus("Calculation complete.");
+  navigator.geolocation.getCurrentPosition(
+    (position) => {
+      if (currentIncidentId !== incidentId) {
+        return;
+      }
+      void saveLocation(incidentId, token, position).catch((error) => {
+        showLocationError(error instanceof Error ? error.message : "");
+      });
+    },
+    (error) => showLocationError(error.message),
+    { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 },
+  );
 }
 
 async function refreshIncident(incidentId, token) {
   for (let attempt = 0; attempt < 10; attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    await new Promise((resolve) => window.setTimeout(resolve, 1000));
     const response = await fetch(`/api/incidents/${incidentId}`, {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!response.ok) {
-      statusMessage.textContent = await readError(response);
-      statusMessage.dataset.error = "true";
+      const error = await readError(response);
+      setStatus(error, true);
+      incidentStatus.textContent = error;
       return;
     }
+
     const record = await response.json();
-    result.textContent = JSON.stringify(record, null, 2);
-    if (record.risk_assessment !== null) {
-      const deliveryStatus =
-        record.status === "failed"
-          ? "Contact notification failed."
-          : record.status === "responding"
-            ? "A contact is responding."
-            : `Alert ${record.status}.`;
-      const adviceStatus =
-        record.risk_assessment_source === "fallback"
-          ? "Fixed safety instructions are shown."
-          : "Gemini risk advice is ready.";
-      statusMessage.textContent = `${deliveryStatus} ${adviceStatus}`;
+    incidentStatus.textContent = `Alert ${record.status}.`;
+    if (record.risk_assessment) {
+      const assessment = record.risk_assessment;
+      riskAssessment.textContent =
+        `Risk: ${assessment.risk_level}. ${assessment.reasons.join(" ")} ` +
+        `Next: ${assessment.next_action}`;
       return;
     }
   }
 }
 
-form.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  statusMessage.textContent = "Queuing alert...";
-  statusMessage.removeAttribute("data-error");
-  result.textContent = "";
-  submitButton.disabled = true;
-  cancelButton.hidden = true;
-
+async function startIncident() {
+  setStatus("Please wait...", false);
   try {
-    const [payload, token] = await Promise.all([
-      Promise.resolve(JSON.parse(incidentData.value)),
-      getDemoToken(),
-    ]);
+    const token = await getDemoToken();
+    const occurredAt = new Date().toISOString();
     const response = await fetch("/api/incidents", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        button_presses: [{ button: "sos", occurred_at: occurredAt }],
+      }),
     });
     if (!response.ok) {
       throw new Error(await readError(response));
     }
     const body = await response.json();
-    statusMessage.textContent =
-      "Alert queued. You can cancel it for five seconds; delivery and risk advice are processing.";
-    result.textContent = JSON.stringify(body, null, 2);
-    const cancelUntil = Date.parse(body.alert.queued_at) + 5000;
-    const cancelWindowRemaining = Math.max(0, cancelUntil - Date.now());
-    cancelButton.hidden = cancelWindowRemaining === 0;
-    window.setTimeout(() => {
-      cancelButton.hidden = true;
-    }, cancelWindowRemaining);
-    void refreshIncident(body.alert.incident_id, token);
+    currentIncidentId = body.alert.incident_id;
+    incidentStatus.textContent = "Alert queued. Location is being requested.";
+    riskAssessment.textContent = "Risk assessment is processing.";
+    setStatus("Calculation complete.");
+    requestIncidentLocation(currentIncidentId, token);
+    void refreshIncident(currentIncidentId, token);
   } catch (error) {
-    statusMessage.textContent =
-      error instanceof SyntaxError
-        ? "Enter valid JSON before submitting."
-        : error instanceof Error
-          ? error.message
-          : "The incident could not be submitted.";
-    statusMessage.dataset.error = "true";
-  } finally {
-    submitButton.disabled = false;
+    setStatus(error instanceof Error ? error.message : "The alert could not be queued.", true);
   }
-});
+}
 
-cancelButton.addEventListener("click", async () => {
-  const incidentId = JSON.parse(result.textContent).alert?.incident_id;
-  if (!incidentId) {
+async function cancelIncident() {
+  if (!currentIncidentId) {
+    expression = "0";
+    freshResult = true;
+    renderDisplay();
     return;
   }
-  cancelButton.disabled = true;
   try {
     const token = await getDemoToken();
-    const response = await fetch(`/api/incidents/${incidentId}/cancel`, {
+    const response = await fetch(`/api/incidents/${currentIncidentId}/cancel`, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!response.ok) {
       throw new Error(await readError(response));
     }
-    statusMessage.textContent = "Alert cancelled. No contact was notified.";
-    cancelButton.hidden = true;
+    currentIncidentId = undefined;
+    incidentStatus.textContent = "Alert cancelled. No contact was notified.";
+    riskAssessment.textContent = "";
+    setStatus("Calculation complete.");
   } catch (error) {
-    statusMessage.textContent =
-      error instanceof Error ? error.message : "The alert could not be cancelled.";
-    statusMessage.dataset.error = "true";
-  } finally {
-    cancelButton.disabled = false;
+    setStatus(error instanceof Error ? error.message : "The alert could not be cancelled.", true);
+  }
+  expression = "0";
+  freshResult = true;
+  renderDisplay();
+}
+
+async function loadContacts() {
+  contactsStatus.textContent = "Loading trusted contacts...";
+  contactList.replaceChildren();
+  try {
+    const token = await getDemoToken();
+    const response = await fetch("/api/contacts", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) {
+      throw new Error(await readError(response));
+    }
+    const contacts = await response.json();
+    if (contacts.length === 0) {
+      contactsStatus.textContent = "No trusted contacts are available.";
+      return;
+    }
+    contactsStatus.textContent = "";
+    for (const contact of contacts) {
+      const item = document.createElement("li");
+      item.textContent = `${contact.display_name} · ${contact.relationship}`;
+      contactList.append(item);
+    }
+  } catch (error) {
+    contactsStatus.textContent =
+      error instanceof Error ? error.message : "Trusted contacts could not be loaded.";
+  }
+}
+
+function openSettings() {
+  settingsPanel.hidden = false;
+  void loadContacts();
+  if (currentIncidentId && demoToken) {
+    void refreshIncident(currentIncidentId, demoToken);
+  }
+}
+
+async function pressEquals() {
+  if (expression === codes.sos) {
+    expression = "0";
+    freshResult = true;
+    renderDisplay();
+    await startIncident();
+    return;
+  }
+  if (expression === codes.cancel) {
+    await cancelIncident();
+    return;
+  }
+  if (expression === codes.pin) {
+    openSettings();
+  }
+
+  try {
+    const result = calculate(expression);
+    expression = result;
+    freshResult = true;
+    renderDisplay(result);
+    setStatus("Calculation complete.");
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : "Invalid calculation.", true);
+  }
+}
+
+function pressKey(key) {
+  if (/^\d$/.test(key) || key === ".") {
+    appendDigit(key);
+  } else if (["+", "-", "*", "/"].includes(key)) {
+    appendOperator(key);
+  } else if (key === "clear") {
+    clearCalculator();
+  } else if (key === "backspace") {
+    backspace();
+  } else if (key === "sign") {
+    changeSign();
+  } else if (key === "percent") {
+    applyPercent();
+  } else if (key === "=") {
+    void pressEquals();
+  }
+}
+
+document.querySelector(".keypad").addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-key]");
+  if (button) {
+    pressKey(button.dataset.key);
   }
 });
+
+document.querySelector("#close-settings").addEventListener("click", () => {
+  settingsPanel.hidden = true;
+});
+
+document.addEventListener("keydown", (event) => {
+  if (/^\d$/.test(event.key) || [".", "+", "-", "*", "/", "="].includes(event.key)) {
+    event.preventDefault();
+    pressKey(event.key);
+  } else if (event.key === "Enter") {
+    event.preventDefault();
+    pressKey("=");
+  } else if (event.key === "Backspace") {
+    pressKey("backspace");
+  } else if (event.key === "Escape") {
+    settingsPanel.hidden = true;
+  }
+});
+
+renderDisplay();

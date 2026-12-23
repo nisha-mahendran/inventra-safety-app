@@ -67,19 +67,22 @@ webhook at `/api/telegram/webhook` with the same webhook secret. Re-apply
 
 ## Milestone 5 — Disguised safety UI (75 min)
 
-- [ ] Build the calculator interface and verify normal calculations work.
-- [ ] Add the demo SOS, cancel, duress, and real-PIN flows; keep the duress
+- [x] Build the calculator interface and verify normal calculations work.
+- [x] Add the demo SOS, cancel, duress, and real-PIN flows; keep the duress
       screen visually normal and do not expose a visible alert.
-- [ ] Request a location snapshot only for an active incident; show a clear
+- [x] Request a location snapshot only for an active incident; show a clear
       error if location permission is unavailable.
-- [ ] Connect the UI to the incident, contact, and risk endpoints; provide
+- [x] Connect the UI to the incident, contact, and risk endpoints; provide
       loading and error states.
-- [ ] Test normal calculation, each code flow, and the active-incident
+- [x] Test normal calculation, each code flow, and the active-incident
       location behavior.
 - [ ] Commit and push the working integrated app to `main`.
 
 **Done when:** the calculator disguise works and the demo SOS-to-contact flow
 and AI advice can be exercised from the UI.
+
+Demo codes for this build: SOS `2580`, cancel `1357`, duress `9999`, and
+settings PIN `1234`.
 
 ## Milestone 6 — Final 45-minute buffer: fixes, README, demo (45 min)
 

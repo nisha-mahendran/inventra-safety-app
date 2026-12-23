@@ -14,6 +14,7 @@ from app.schemas import (
     IncidentRecord,
     IncidentRequest,
     IncidentResponse,
+    LocationSnapshot,
 )
 from app.services import db_service
 from app.services.access_service import (
@@ -117,6 +118,20 @@ def cancel_incident(
             detail="The alert can no longer be cancelled",
         )
     return {"status": "cancelled"}
+
+
+@app.post("/api/incidents/{incident_id}/location")
+def save_incident_location(
+    incident_id: UUID,
+    location: LocationSnapshot,
+    authorization: str | None = Header(default=None),
+) -> dict[str, str]:
+    _require_demo_user(authorization)
+    if not db_service.add_incident_location(incident_id, location):
+        if db_service.get_incident(incident_id) is None:
+            raise HTTPException(status_code=404, detail="Incident not found")
+        raise HTTPException(status_code=409, detail="Incident is no longer active")
+    return {"status": "saved"}
 
 
 @app.get("/api/contact/incidents/{incident_id}", response_model=IncidentRecord)

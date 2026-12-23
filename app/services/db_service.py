@@ -14,6 +14,7 @@ from app.schemas import (
     IncidentEvent,
     IncidentRecord,
     IncidentRequest,
+    LocationSnapshot,
     RiskAssessment,
 )
 from app.services.access_service import token_hash
@@ -138,6 +139,61 @@ def create_queued_incident(incident: IncidentRequest) -> AlertReceipt:
         status="queued",
         queued_at=created_at,
     )
+
+
+def add_incident_location(
+    incident_id: UUID, location: LocationSnapshot
+) -> bool:
+    record = get_incident(incident_id)
+    if record is None or record.status not in {
+        "queued",
+        "sending",
+        "delivered",
+        "responding",
+    }:
+        return False
+
+    event = IncidentEvent(
+        id=uuid4(),
+        event_type="location",
+        occurred_at=location.captured_at,
+        data={
+            "latitude": location.latitude,
+            "longitude": location.longitude,
+        },
+    )
+    client = _client()
+    if client is None:
+        current = _demo_incidents.get(incident_id)
+        if current is None or current.status not in {
+            "queued",
+            "sending",
+            "delivered",
+            "responding",
+        }:
+            return False
+        _demo_incidents[incident_id] = current.model_copy(
+            update={"events": [*current.events, event]}
+        )
+        return True
+
+    result = (
+        client.table("events")
+        .insert(
+            {
+                "id": str(event.id),
+                "incident_id": str(incident_id),
+                "event_type": event.event_type,
+                "occurred_at": event.occurred_at.isoformat(),
+                "data": event.data,
+            }
+        )
+        .select("id")
+        .execute()
+    )
+    if not result.data:
+        raise RuntimeError("Incident location was not saved to Supabase")
+    return True
 
 
 def save_risk_assessment(
