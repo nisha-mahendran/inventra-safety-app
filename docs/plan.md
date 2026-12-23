@@ -97,14 +97,221 @@ settings PIN `1234`.
 **Done when:** tests and deployed smoke checks pass, README and demo are ready,
 and the final changes are committed.
 
-## Later
+## Later — remaining milestones (estimated 12 hours)
 
-- Check-in timer, heartbeat, and scheduled expiry alerts.
-- Repeated location updates, offline alert queue, and retry/deduplication.
-- Multi-contact escalation and response rounds.
-- Audio recording, upload retries, fingerprint verification, and deletion/
-  restore flow.
-- Shake, voice, and photo triggers.
+### Milestone 7 — Vercel-safe state and scheduled SOS dispatch (2 hours)
 
-These are deferred because they require additional background behavior,
-permissions, storage, or delivery paths that do not fit the six-hour limit.
+**Vercel review:** The deployed `GET /health` and `GET /` both returned HTTP
+200. The 20 local tests pass, but they mock integrations and do not exercise
+multiple Vercel instances or function shutdown. SOS dispatch currently waits
+five seconds in a FastAPI `BackgroundTasks` task; demo incidents, contacts,
+invites, and contact links are process-local when Supabase is not configured.
+The demo signing secret is also process-local unless `ACCESS_TOKEN_SECRET` is
+set. These are not reliable cross-instance deployment guarantees.
+
+- **Tasks**
+  - Require stable `ACCESS_TOKEN_SECRET` and Supabase persistence for deployed
+    state-changing safety flows; keep the in-memory fallback for local demos
+    only and make its non-durable status explicit.
+  - Replace the sleeping background task with a due-time record and an
+    idempotent, secret-protected endpoint that processes due work from
+    Supabase. Check the secret with constant-time comparison and atomically
+    claim each incident before sending.
+  - Configure Supabase Cron to call the endpoint; do not depend on a phone
+    timer, a Vercel process staying warm, or FastAPI memory.
+  - Keep the five-second cancellation cutoff server-side and schedule the
+    Supabase Cron poll at one-second intervals, which current Supabase Cron
+    documentation supports. Measure deployed scheduler/HTTP jitter and state
+    the observed delivery timing; do not claim zero-delay dispatch.
+- **Estimate:** 2 hours.
+- **Done when:** a queued incident survives separate Vercel invocations, can
+  be cancelled only before its persisted deadline, and is sent at most once
+  by a scheduled invocation shortly after the five-second deadline without
+  the phone remaining open.
+- **Tests:** reject missing/wrong scheduler secrets; process only due,
+  uncancelled incidents; prove repeated/concurrent scheduler calls do not
+  duplicate a Telegram send; verify state across fresh app instances; smoke
+  test the deployed health, app page, authenticated scheduler, and an alert.
+- **Manual setup:** configure `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`,
+  `ACCESS_TOKEN_SECRET`, `APP_BASE_URL`, and a new `SCHEDULER_SECRET` in
+  Vercel; apply the updated SQL; enable Supabase `pg_cron` and `pg_net`, store
+  the endpoint URL and scheduler secret in Supabase Vault, and create a
+  one-second `net.http_post` job using the cadence supported by the project.
+  Keep the existing Telegram token, username, webhook secret, and bot webhook
+  configured.
+
+### Milestone 8 — Multi-contact escalation and incident closure (2 hours)
+
+- **Tasks**
+  - Track each contact attempt and its delivery state; send to the next
+    enabled, linked contact after 60 seconds without a response, for up to
+    three rounds.
+  - Record Telegram acceptance separately from a contact response; show
+    queued, accepted, responding, no response, and failed states. Do not call
+    Telegram acceptance a read receipt.
+  - Make “I'm responding” stop further escalation. Let the user or an
+    authorized contact close the incident; record who closed it and stop
+    escalation and location sharing.
+  - Extend the Milestone 7 scheduled endpoint for due escalation work.
+- **Estimate:** 2 hours.
+- **Done when:** escalation advances once per 60-second response window,
+  stops immediately on response or closure, and the recorded status matches
+  Telegram's actual acceptance/response signals.
+- **Tests:** mock Telegram acceptance/failure; test each round, exhausted
+  contacts, response at the boundary, duplicate scheduler calls, unauthorized
+  closure, and no sends or location updates after closure.
+- **Manual setup:** apply the updated SQL; set the existing Telegram
+  environment variables and webhook; link and test every contact's Telegram
+  chat. No additional service beyond the Milestone 7 scheduler.
+- **Design assumption:** no contact/escalation screenshot exists in
+  `docs/design/`; extend the existing plain contact page and calculator
+  settings/status panel, retaining their current colors, typography, and
+  spacing rather than introducing a new visual style.
+
+### Milestone 9 — Check-in timer and unreachable alert (1 hour)
+
+- **Tasks**
+  - Persist a check-in deadline and last server heartbeat; confirm a check-in
+    with the real PIN and record timer events.
+  - Process expiries through the Supabase scheduled endpoint. Include the last
+    known location and its timestamp, and label the user unreachable only
+    when the documented heartbeat threshold has elapsed.
+  - Explain during timer setup that a lost signal can cause a false alarm.
+- **Estimate:** 1 hour.
+- **Done when:** expiry is handled without an open phone or warm FastAPI
+  process, and the alert accurately distinguishes reachable from
+  unreachable while showing the age of any location.
+- **Tests:** check-in before/after deadline, missed timer, stale/fresh
+  heartbeat, missing/stale location, duplicate expiry processing, and
+  unauthenticated scheduler calls.
+- **Manual setup:** apply the timer/heartbeat SQL changes and retain the
+  Milestone 7 Supabase Cron job and Vercel secrets.
+- **Design assumption:** no timer screenshot exists in `docs/design/`; put
+  timer controls and the false-alarm warning in the existing settings panel,
+  using its current panel and status-message styles.
+
+### Milestone 10 — 60-second audio and tamper check (1.5 hours)
+
+- **Tasks**
+  - Record at most 60 seconds, stop automatically at the limit, and compute a
+    SHA-256 fingerprint before upload.
+  - Upload the recording and fingerprint to private Supabase Storage/database
+    records; provide a verification action that recomputes the fingerprint
+    and reports unchanged or altered.
+  - Keep a failed upload on the phone and retry while the app is open; show
+    explicit permission, upload, and verification errors.
+- **Estimate:** 1.5 hours.
+- **Done when:** an uploaded recording can be verified as unchanged, a
+  modified recording is reported as altered, and an interrupted upload is
+  not reported as saved.
+- **Tests:** mocked microphone/storage flows, 60-second limit, permission
+  denial, retry without duplicate evidence, matching/mismatching fingerprints,
+  and contact access restrictions.
+- **Manual setup:** apply the evidence SQL, create a private Supabase Storage
+  bucket with access policies, configure HTTPS on the deployed app, and test
+  microphone permission on the demo phone. No new client-side secret.
+- **Design assumption:** no recording/evidence screenshot exists in
+  `docs/design/`; use the existing settings panel and status styles, and
+  assume browser permission indicators remain visible.
+
+### Milestone 11 — Location updates and offline alert queue (2 hours)
+
+- **Tasks**
+  - Send location updates every 15 seconds only during an active incident
+    while the page is open; send a location-free heartbeat while a check-in
+    timer is active.
+  - Queue offline alerts in IndexedDB and send them when connectivity returns
+    and the app is open. Give each alert a stable unique ID and enforce
+    server-side deduplication.
+  - Stop location updates and queue processing for closed incidents; display
+    the last location time and explicit offline/permission errors.
+- **Estimate:** 2 hours.
+- **Done when:** reconnecting retries deliver each queued alert once, and
+  location/heartbeat behavior is limited to the states above. Do not promise
+  background delivery while the browser is closed or the device is offline.
+- **Tests:** mocked geolocation and network transitions; repeat submission
+  with the same ID; ordering and retry after reconnect; no duplicate incident,
+  no location outside an active incident, and no updates after closure.
+- **Manual setup:** apply the location/queue SQL and indexes; set the existing
+  Supabase variables; use the deployed HTTPS origin and grant location
+  permission on the demo phone.
+- **Design assumption:** no live-location/offline screenshot exists in
+  `docs/design/`; show concise status and timestamp text in the existing
+  calculator/settings styles without adding a map.
+
+### Milestone 12 — Incident timeline and delayed PIN deletion (1.5 hours)
+
+- **Tasks**
+  - Build a chronological incident timeline for alert, delivery attempts,
+    responses, check-ins, location updates, evidence verification, and
+    closure; record the actor for consequential actions.
+  - Require the real PIN for deletion, immediately hide the incident/evidence,
+    and schedule permanent deletion after 24 hours. Support the spec's
+    proposed restore code during that window.
+  - Perform due deletion through the Supabase scheduled endpoint; keep
+    contacts' access during the delay as specified.
+  - Do not treat the current hard-coded demo PIN as secure authorization;
+    verify a protected PIN representation and never store/log the plaintext.
+- **Estimate:** 1.5 hours.
+- **Done when:** timeline entries persist in order; deletion is hidden
+  immediately, restorable only during the 24-hour window, and permanently
+  purged by scheduled work afterward.
+- **Tests:** event ordering/actor, unauthorized access, correct/incorrect PIN,
+  restore before and rejection after deadline, contacts' access during the
+  delay, duplicate purge calls, and evidence removal.
+- **Manual setup:** apply timeline/deletion SQL and indexes; retain Supabase
+  Cron/Vault setup and configure the demo PIN through the supported setup
+  flow.
+- **Design assumption:** no timeline/deletion screenshot exists in
+  `docs/design/`; render a simple chronological list and confirmation/status
+  messages in the existing panel style, with no new navigation pattern.
+
+### Milestone 13 — Shake trigger (optional, 30 minutes)
+
+- **Tasks**
+  - Add a foreground-only shake trigger with a configurable sensitivity
+    threshold and an unobtrusive enable/disable setting.
+  - Request motion permission only when needed; route a trigger through the
+    same persisted SOS flow.
+- **Estimate:** 30 minutes.
+- **Done when:** supported phones can trigger the existing SOS path without
+  duplicate incidents, while unsupported browsers fail clearly and the
+  calculator remains usable.
+- **Tests:** unit-test threshold/debounce and duplicate suppression; manually
+  verify permission, normal calculator motion, and SOS behavior on the demo
+  phone.
+- **Manual setup:** use the HTTPS deployment and grant motion permission if
+  the browser requires it; no SQL or new environment variables.
+- **Design assumption:** no shake screenshot exists in `docs/design/`; use an
+  optional toggle in existing settings and keep the calculator screen
+  unchanged.
+
+### Milestone 14 — Final tests, README, and demo rehearsal (1.5 hours)
+
+- **Tasks**
+  - Run the full test suite and add focused integration tests for persistence,
+    scheduler idempotency, escalation, timer expiry, offline retries,
+    evidence verification, deletion, and closure.
+  - Update README setup, SQL, Vercel/Supabase secrets and Cron, Telegram
+    linking, permission requirements, scheduler latency, and limitations.
+  - Rehearse the demo on the deployed Vercel app with the demo phone and
+    linked Telegram contacts; verify both success and failure states.
+- **Estimate:** 1.5 hours.
+- **Done when:** tests pass, the deployed end-to-end flow is rehearsed, setup
+  instructions reproduce it, and README claims match verified behavior.
+- **Tests:** full `python -m pytest tests`; deployed smoke checks for `/`,
+  `/health`, scheduler authentication, SOS/cancel, escalation/response,
+  check-in expiry, offline retry, evidence verification, and delayed deletion.
+- **Manual setup:** confirm all Vercel variables, Supabase SQL/extensions,
+  Vault secrets/Cron schedule, Telegram webhook and linked chats, and phone
+  permissions before rehearsal.
+- **Design assumption:** no additional screenshots exist in `docs/design/`;
+  preserve the existing calculator/contact-page visual language for any
+  remaining states.
+
+**If the remaining work does not fit:** cut Milestone 13 (shake) first. Next,
+defer Milestone 10 (audio fingerprinting) and Milestone 12 (timeline/deletion)
+as complete, clearly documented limitations rather than shipping partial
+evidence or deletion behavior. Keep the Vercel-safe dispatch, response
+escalation, timer, and offline deduplication work; do not claim unimplemented
+features in the tagline or demo.
