@@ -2,8 +2,15 @@ create table if not exists public.incidents (
     id uuid primary key default gen_random_uuid(),
     created_at timestamptz not null,
     status text not null default 'queued',
-    risk_assessment jsonb
+    risk_assessment jsonb,
+    risk_assessment_source text,
+    cancel_deadline timestamptz
 );
+
+alter table public.incidents
+    add column if not exists cancel_deadline timestamptz;
+alter table public.incidents
+    add column if not exists risk_assessment_source text;
 
 create table if not exists public.events (
     id uuid primary key default gen_random_uuid(),
@@ -25,6 +32,30 @@ create table if not exists public.contacts (
     enabled boolean not null default true
 );
 
+insert into public.contacts (id, display_name, relationship, priority)
+values
+    ('c8052490-d3db-4b44-85ce-a15050d80c24', 'Maya Patel', 'Sister', 1),
+    ('0af1bf05-0eb0-474d-bba5-c4fa713e8545', 'Asha Rao', 'Friend', 2)
+on conflict (id) do nothing;
+
+create table if not exists public.incident_contact_links (
+    token_hash text primary key,
+    incident_id uuid not null references public.incidents (id) on delete cascade,
+    contact_id uuid not null references public.contacts (id) on delete cascade,
+    expires_at timestamptz not null
+);
+
+create index if not exists incident_contact_links_incident_contact_idx
+    on public.incident_contact_links (incident_id, contact_id);
+
+create table if not exists public.contact_link_tokens (
+    token_hash text primary key,
+    contact_id uuid not null references public.contacts (id) on delete cascade,
+    expires_at timestamptz not null
+);
+
 alter table public.incidents enable row level security;
 alter table public.events enable row level security;
 alter table public.contacts enable row level security;
+alter table public.incident_contact_links enable row level security;
+alter table public.contact_link_tokens enable row level security;

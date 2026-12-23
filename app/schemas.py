@@ -45,8 +45,28 @@ class AlertReceipt(StrictModel):
 
 class IncidentResponse(StrictModel):
     alert: AlertReceipt
-    risk_assessment: RiskAssessment
-    risk_assessment_source: Literal["gemini", "fallback"]
+    risk_assessment: RiskAssessment | None = None
+    risk_assessment_source: Literal["pending", "gemini", "fallback"] = "pending"
+
+
+class DemoSession(StrictModel):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_at: datetime
+
+
+class ContactRecord(StrictModel):
+    id: UUID
+    display_name: str
+    relationship: str
+    priority: int
+    telegram_chat_id: str | None = None
+    enabled: bool = True
+
+
+class ContactLink(StrictModel):
+    url: str
+    expires_at: datetime
 
 
 class IncidentEvent(StrictModel):
@@ -59,6 +79,8 @@ class IncidentEvent(StrictModel):
 class IncidentRecord(StrictModel):
     incident_id: UUID
     created_at: datetime
-    status: Literal["queued"]
+    status: Literal["queued", "cancelled", "sending", "delivered", "responding", "failed"]
     events: list[IncidentEvent]
     risk_assessment: RiskAssessment | None = None
+    risk_assessment_source: Literal["gemini", "fallback"] | None = None
+    cancel_deadline: datetime | None = None

@@ -1,5 +1,7 @@
 import json
+import asyncio
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
@@ -7,7 +9,7 @@ from pydantic import ValidationError
 
 from app import main
 from app.config import Settings
-from app.schemas import IncidentRequest, IncidentRecord, RiskAssessment
+from app.schemas import ContactRecord, IncidentRequest, IncidentRecord, RiskAssessment
 from app.services import db_service, gemini_service, logic
 
 
@@ -136,18 +138,33 @@ def test_incident_is_queued_before_risk_assessment(
             "fallback",
         )
 
+    async def fake_complete_queued_incident(
+        incident_id: UUID, incident: IncidentRequest
+    ) -> None:
+        observed["queued_first"] = (
+            len(created_incident_ids) == 1
+            and db_service.get_incident(incident_id) is not None
+        )
+        assessment, _ = fake_assess_risk(incident)
+        db_service.save_risk_assessment(incident_id, assessment, "fallback")
+
     monkeypatch.setattr(db_service, "create_queued_incident", track_incident_creation)
     monkeypatch.setattr(logic, "assess_risk", fake_assess_risk)
+    monkeypatch.setattr(main, "complete_queued_incident", fake_complete_queued_incident)
+    client = TestClient(main.app)
+    token = client.post("/api/demo/session").json()["access_token"]
 
-    response = TestClient(main.app).post(
+    response = client.post(
         "/api/incidents",
         json=_sample_incident().model_dump(mode="json"),
+        headers={"Authorization": f"Bearer {token}"},
     )
 
     assert response.status_code == 200
     assert response.json()["alert"]["status"] == "queued"
-    assert response.json()["risk_assessment_source"] == "fallback"
+    assert response.json()["risk_assessment_source"] == "pending"
     assert observed["queued_first"]
+    assert db_service.get_incident(created_incident_ids[0]).risk_assessment is not None
 
 
 def test_demo_incident_can_be_created_and_retrieved(
@@ -165,7 +182,7 @@ def test_demo_incident_can_be_created_and_retrieved(
         reasons=["An SOS press was recorded."],
         next_action="Contact the user directly.",
     )
-    db_service.save_risk_assessment(receipt.incident_id, assessment)
+    db_service.save_risk_assessment(receipt.incident_id, assessment, "fallback")
     record = db_service.get_incident(receipt.incident_id)
 
     assert record is not None
@@ -265,7 +282,7 @@ def test_supabase_incident_and_events_are_persisted_and_retrieved(
         reasons=["An SOS press was recorded."],
         next_action="Contact the user directly.",
     )
-    db_service.save_risk_assessment(receipt.incident_id, assessment)
+    db_service.save_risk_assessment(receipt.incident_id, assessment, "fallback")
     record = db_service.get_incident(receipt.incident_id)
 
     assert record is not None
@@ -273,16 +290,289 @@ def test_supabase_incident_and_events_are_persisted_and_retrieved(
     assert record.risk_assessment == assessment
 
 
-def test_incident_read_endpoint_returns_demo_records_and_404s() -> None:
+def test_incident_read_endpoint_requires_user_role_and_returns_404s() -> None:
     sample_id = "574906f2-bca3-465f-ad0a-c74cf60d48cb"
     client = TestClient(main.app)
 
-    response = client.get(f"/api/incidents/{sample_id}")
-    missing = client.get("/api/incidents/574906f2-bca3-465f-ad0a-c74cf60d48cc")
+    unauthorized = client.get(f"/api/incidents/{sample_id}")
+    token = client.post("/api/demo/session").json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    response = client.get(f"/api/incidents/{sample_id}", headers=headers)
+    missing = client.get(
+        "/api/incidents/574906f2-bca3-465f-ad0a-c74cf60d48cc",
+        headers=headers,
+    )
 
+    assert unauthorized.status_code == 401
     assert response.status_code == 200
     assert len(IncidentRecord.model_validate(response.json()).events) == 3
     assert missing.status_code == 404
+
+
+def test_incident_creation_requires_demo_user_session() -> None:
+    response = TestClient(main.app).post(
+        "/api/incidents",
+        json=_sample_incident().model_dump(mode="json"),
+    )
+
+    assert response.status_code == 401
+
+
+def test_contact_link_is_incident_scoped_and_can_respond(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        db_service,
+        "get_settings",
+        lambda: Settings(supabase_url=None, supabase_service_role_key=None),
+    )
+    incident = _sample_incident()
+    receipt = db_service.create_queued_incident(incident)
+    contact_id = UUID("c8052490-d3db-4b44-85ce-a15050d80c24")
+    token, _ = db_service.create_incident_contact_link(receipt.incident_id, contact_id)
+    db_service.set_incident_status(receipt.incident_id, "delivered")
+    client = TestClient(main.app)
+
+    allowed = client.get(
+        f"/api/contact/incidents/{receipt.incident_id}",
+        params={"token": token},
+    )
+    wrong_incident = client.get(
+        "/api/contact/incidents/574906f2-bca3-465f-ad0a-c74cf60d48cb",
+        params={"token": token},
+    )
+    response = client.post(
+        f"/api/contact/incidents/{receipt.incident_id}/respond",
+        params={"token": token},
+    )
+
+    assert allowed.status_code == 200
+    assert wrong_incident.status_code == 404
+    assert response.status_code == 200
+    assert db_service.get_incident(receipt.incident_id).status == "responding"
+
+
+def test_cancellation_prevents_alert_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        db_service,
+        "get_settings",
+        lambda: Settings(supabase_url=None, supabase_service_role_key=None),
+    )
+    receipt = db_service.create_queued_incident(_sample_incident())
+
+    assert db_service.cancel_incident(receipt.incident_id)
+    assert not db_service.claim_alert_dispatch(receipt.incident_id)
+    assert db_service.get_incident(receipt.incident_id).status == "cancelled"
+
+
+def test_contact_can_link_telegram_chat_with_expiring_invite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        db_service,
+        "get_settings",
+        lambda: Settings(supabase_url=None, supabase_service_role_key=None),
+    )
+    monkeypatch.setattr(
+        main,
+        "get_settings",
+        lambda: Settings(
+            supabase_url=None,
+            supabase_service_role_key=None,
+            telegram_bot_username="inventra_demo_bot",
+            telegram_webhook_secret="webhook-secret",
+        ),
+    )
+    monkeypatch.setattr(db_service, "_demo_contacts", db_service.get_contacts())
+    client = TestClient(main.app)
+    user_token = client.post("/api/demo/session").json()["access_token"]
+    contact_id = "c8052490-d3db-4b44-85ce-a15050d80c24"
+    invite_response = client.post(
+        f"/api/contacts/{contact_id}/telegram-invite",
+        headers={"Authorization": f"Bearer {user_token}"},
+    )
+    invite_token = invite_response.json()["url"].split("start=", maxsplit=1)[1]
+    linked = client.post(
+        "/api/telegram/webhook",
+        headers={"X-Telegram-Bot-Api-Secret-Token": "webhook-secret"},
+        json={"message": {"text": f"/start {invite_token}", "chat": {"id": 9876}}},
+    )
+
+    assert invite_response.status_code == 200
+    assert invite_response.json()["url"].startswith(
+        "https://t.me/inventra_demo_bot?start="
+    )
+    assert linked.status_code == 200
+    assert linked.json() == {"ok": True}
+    assert db_service.get_contacts()[0].telegram_chat_id == "9876"
+
+
+def test_background_dispatch_sends_location_and_contact_link(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        db_service,
+        "get_settings",
+        lambda: Settings(supabase_url=None, supabase_service_role_key=None),
+    )
+    monkeypatch.setattr(
+        logic,
+        "get_settings",
+        lambda: Settings(
+            supabase_url=None,
+            supabase_service_role_key=None,
+            telegram_bot_token="test-token",
+            app_base_url="https://demo.example",
+        ),
+    )
+    contact = ContactRecord(
+        id=UUID("c8052490-d3db-4b44-85ce-a15050d80c24"),
+        display_name="Maya Patel",
+        relationship="Sister",
+        priority=1,
+        telegram_chat_id="12345",
+    )
+    monkeypatch.setattr(db_service, "get_first_enabled_contact", lambda: contact)
+    monkeypatch.setattr(db_service, "get_contacts", lambda: [contact])
+    receipt = db_service.create_queued_incident(_sample_incident())
+    record = db_service.get_incident(receipt.incident_id)
+    db_service._demo_incidents[receipt.incident_id] = record.model_copy(
+        update={"cancel_deadline": record.created_at}
+    )
+    sent: dict[str, str] = {}
+
+    async def fake_send_alert(
+        bot_token: str, chat_id: str, message: str, incident_id: str
+    ) -> None:
+        sent.update(
+            bot_token=bot_token,
+            chat_id=chat_id,
+            message=message,
+            incident_id=incident_id,
+        )
+
+    monkeypatch.setattr(logic, "send_alert", fake_send_alert)
+    monkeypatch.setattr(
+        logic,
+        "assess_risk",
+        lambda _: (
+            RiskAssessment(
+                risk_level="high",
+                reasons=["An SOS was recorded."],
+                next_action="Contact the user.",
+            ),
+            "fallback",
+        ),
+    )
+
+    asyncio.run(logic.complete_queued_incident(receipt.incident_id, _sample_incident()))
+
+    assert sent["bot_token"] == "test-token"
+    assert sent["chat_id"] == "12345"
+    assert str(receipt.incident_id) in sent["message"]
+    assert "37.7749, -122.4194" in sent["message"]
+    assert f"https://demo.example/contact/{receipt.incident_id}#token=" in sent["message"]
+    assert db_service.get_incident(receipt.incident_id).status == "delivered"
+    assert db_service.get_incident(receipt.incident_id).risk_assessment is not None
+
+    monkeypatch.setattr(
+        main,
+        "get_settings",
+        lambda: Settings(
+            supabase_url=None,
+            supabase_service_role_key=None,
+            telegram_webhook_secret="webhook-secret",
+        ),
+    )
+    callback = TestClient(main.app).post(
+        "/api/telegram/webhook",
+        headers={"X-Telegram-Bot-Api-Secret-Token": "webhook-secret"},
+        json={
+            "callback_query": {
+                "data": f"respond:{receipt.incident_id}",
+                "message": {"chat": {"id": 12345}},
+            }
+        },
+    )
+    assert callback.json() == {"ok": True}
+    assert db_service.get_incident(receipt.incident_id).status == "responding"
+
+
+def test_cancelled_incident_never_calls_telegram_sender(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        db_service,
+        "get_settings",
+        lambda: Settings(supabase_url=None, supabase_service_role_key=None),
+    )
+    receipt = db_service.create_queued_incident(_sample_incident())
+    record = db_service.get_incident(receipt.incident_id)
+    db_service._demo_incidents[receipt.incident_id] = record.model_copy(
+        update={"cancel_deadline": record.created_at, "status": "cancelled"}
+    )
+
+    async def unexpected_send(*_: str) -> None:
+        pytest.fail("A cancelled incident must not notify a contact")
+
+    monkeypatch.setattr(logic, "send_alert", unexpected_send)
+    asyncio.run(logic.complete_queued_incident(receipt.incident_id, _sample_incident()))
+
+    assert db_service.get_incident(receipt.incident_id).status == "cancelled"
+
+
+def test_unlinked_first_contact_does_not_skip_to_later_contact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        db_service,
+        "get_settings",
+        lambda: Settings(supabase_url=None, supabase_service_role_key=None),
+    )
+    contacts = [
+        ContactRecord(
+            id=UUID("c8052490-d3db-4b44-85ce-a15050d80c24"),
+            display_name="First",
+            relationship="Sister",
+            priority=1,
+            telegram_chat_id=None,
+        ),
+        ContactRecord(
+            id=UUID("0af1bf05-0eb0-474d-bba5-c4fa713e8545"),
+            display_name="Second",
+            relationship="Friend",
+            priority=2,
+            telegram_chat_id="12345",
+        ),
+    ]
+    monkeypatch.setattr(db_service, "get_contacts", lambda: contacts)
+    receipt = db_service.create_queued_incident(_sample_incident())
+    record = db_service.get_incident(receipt.incident_id)
+    db_service._demo_incidents[receipt.incident_id] = record.model_copy(
+        update={"cancel_deadline": record.created_at}
+    )
+
+    async def unexpected_send(*_: str) -> None:
+        pytest.fail("A later contact must not be notified in the one-contact flow")
+
+    monkeypatch.setattr(logic, "send_alert", unexpected_send)
+    monkeypatch.setattr(
+        logic,
+        "assess_risk",
+        lambda _: (
+            RiskAssessment(
+                risk_level="medium",
+                reasons=["Automated advice is unavailable."],
+                next_action="Contact the user directly.",
+            ),
+            "fallback",
+        ),
+    )
+    asyncio.run(logic.complete_queued_incident(receipt.incident_id, _sample_incident()))
+
+    assert db_service.get_incident(receipt.incident_id).status == "failed"
 
 
 def test_supabase_credentials_must_be_configured_together() -> None:

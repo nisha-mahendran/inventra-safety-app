@@ -49,17 +49,21 @@ Apply `supabase/schema.sql` in the Supabase SQL editor and set
 
 ## Milestone 4 — Demo access and basic alert delivery (60 min)
 
-- [ ] Implement the two demo roles and enforce server-side access checks.
-- [ ] Use a contact-specific expiring link; do not build full sign-up.
-- [ ] Implement the five-second SOS/cancel window and one-contact alert path.
-- [ ] Send the basic Telegram alert with the incident location and response
+- [x] Implement the two demo roles and enforce server-side access checks.
+- [x] Use a contact-specific expiring link; do not build full sign-up.
+- [x] Implement the five-second SOS/cancel window and one-contact alert path.
+- [x] Send the basic Telegram alert with the incident location and response
       action; keep a mock sender for automated tests.
-- [ ] Test that unauthorized contacts cannot view an incident and cancellation
+- [x] Test that unauthorized contacts cannot view an incident and cancellation
       prevents contact notification.
-- [ ] Commit and push the working access and alert flow to `main`.
+- [x] Commit and push the working access and alert flow to `main`.
 
 **Done when:** the demo user can raise or cancel an alert, and only its linked
 contact can view/respond to it.
+Set `APP_BASE_URL`, `ACCESS_TOKEN_SECRET`, `TELEGRAM_BOT_TOKEN`,
+`TELEGRAM_BOT_USERNAME`, and `TELEGRAM_WEBHOOK_SECRET`; configure the Telegram
+webhook at `/api/telegram/webhook` with the same webhook secret. Re-apply
+`supabase/schema.sql` to add the access-link tables and demo contacts.
 
 ## Milestone 5 — Disguised safety UI (75 min)
 

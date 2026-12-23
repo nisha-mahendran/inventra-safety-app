@@ -1,4 +1,5 @@
 fastapi
 google-genai
+httpx
 pydantic-settings
 supabase
