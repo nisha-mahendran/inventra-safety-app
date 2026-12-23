@@ -76,7 +76,7 @@ webhook at `/api/telegram/webhook` with the same webhook secret. Re-apply
       loading and error states.
 - [x] Test normal calculation, each code flow, and the active-incident
       location behavior.
-- [ ] Commit and push the working integrated app to `main`.
+- [x] Commit and push the working integrated app to `main`.
 
 **Done when:** the calculator disguise works and the demo SOS-to-contact flow
 and AI advice can be exercised from the UI.
