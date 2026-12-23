@@ -86,13 +86,13 @@ settings PIN `1234`.
 
 ## Milestone 6 — Final 45-minute buffer: fixes, README, demo (45 min)
 
-- [ ] Fix only release-blocking issues; do not add features.
-- [ ] Write the README setup steps, environment variables, demo flow, and
+- [x] Fix only release-blocking issues; do not add features.
+- [x] Write the README setup steps, environment variables, demo flow, and
       limitations, including that location is sent to Gemini.
-- [ ] Run the focused tests and smoke-test the deployed app and `/health`.
-- [ ] Prepare the demo sequence and confirm the required service credentials
+- [x] Run the focused tests and smoke-test the deployed app and `/health`.
+- [x] Prepare the demo sequence and confirm the required service credentials
       or fallback behavior.
-- [ ] Commit and push the final working app and documentation to `main`.
+- [x] Commit and push the final working app and documentation to `main`.
 
 **Done when:** tests and deployed smoke checks pass, README and demo are ready,
 and the final changes are committed.

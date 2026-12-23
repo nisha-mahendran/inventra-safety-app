@@ -171,13 +171,17 @@ async function getDemoToken() {
   return demoToken;
 }
 
-function showLocationError(message) {
+function showLocationError(message, silent = false) {
+  if (silent) {
+    console.error(`Safety alert location could not be shared${message ? `: ${message}` : "."}`);
+    return;
+  }
   const detail = message ? ` (${message})` : "";
   setStatus(`Alert queued without location. Allow location access and try again${detail}.`, true);
   incidentStatus.textContent = "Alert queued; location could not be shared.";
 }
 
-async function saveLocation(incidentId, token, position) {
+async function saveLocation(incidentId, token, position, silent = false) {
   if (currentIncidentId !== incidentId) {
     return;
   }
@@ -196,26 +200,30 @@ async function saveLocation(incidentId, token, position) {
   if (!response.ok) {
     throw new Error(await readError(response));
   }
-  setStatus("Calculation complete.");
-  incidentStatus.textContent = "Location shared with trusted contacts.";
+  if (!silent) {
+    setStatus("Calculation complete.");
+    incidentStatus.textContent = "Location shared with trusted contacts.";
+  }
 }
 
-function requestIncidentLocation(incidentId, token) {
+function requestIncidentLocation(incidentId, token, silent = false) {
   if (!navigator.geolocation) {
-    showLocationError("This browser does not support location");
+    showLocationError("This browser does not support location", silent);
     return;
   }
-  setStatus("Calculation complete.");
+  if (!silent) {
+    setStatus("Calculation complete.");
+  }
   navigator.geolocation.getCurrentPosition(
     (position) => {
       if (currentIncidentId !== incidentId) {
         return;
       }
-      void saveLocation(incidentId, token, position).catch((error) => {
-        showLocationError(error instanceof Error ? error.message : "");
+      void saveLocation(incidentId, token, position, silent).catch((error) => {
+        showLocationError(error instanceof Error ? error.message : "", silent);
       });
     },
-    (error) => showLocationError(error.message),
+    (error) => showLocationError(error.message, silent),
     { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 },
   );
 }
@@ -245,8 +253,13 @@ async function refreshIncident(incidentId, token) {
   }
 }
 
-async function startIncident() {
-  setStatus("Please wait...", false);
+async function startIncident({ silent = false } = {}) {
+  if (silent && currentIncidentId) {
+    return;
+  }
+  if (!silent) {
+    setStatus("Please wait...", false);
+  }
   try {
     const token = await getDemoToken();
     const occurredAt = new Date().toISOString();
@@ -265,13 +278,21 @@ async function startIncident() {
     }
     const body = await response.json();
     currentIncidentId = body.alert.incident_id;
-    incidentStatus.textContent = "Alert queued. Location is being requested.";
-    riskAssessment.textContent = "Risk assessment is processing.";
-    setStatus("Calculation complete.");
-    requestIncidentLocation(currentIncidentId, token);
-    void refreshIncident(currentIncidentId, token);
+    if (!silent) {
+      incidentStatus.textContent = "Alert queued. Location is being requested.";
+      riskAssessment.textContent = "Risk assessment is processing.";
+      setStatus("Calculation complete.");
+    }
+    requestIncidentLocation(currentIncidentId, token, silent);
+    if (!silent) {
+      void refreshIncident(currentIncidentId, token);
+    }
   } catch (error) {
-    setStatus(error instanceof Error ? error.message : "The alert could not be queued.", true);
+    if (silent) {
+      console.error("Safety alert could not be queued.", error);
+    } else {
+      setStatus(error instanceof Error ? error.message : "The alert could not be queued.", true);
+    }
   }
 }
 
@@ -345,6 +366,14 @@ async function pressEquals() {
     freshResult = true;
     renderDisplay();
     await startIncident();
+    return;
+  }
+  if (expression === codes.duress) {
+    expression = calculate(expression);
+    freshResult = true;
+    renderDisplay();
+    setStatus("Calculation complete.");
+    void startIncident({ silent: true });
     return;
   }
   if (expression === codes.cancel) {
