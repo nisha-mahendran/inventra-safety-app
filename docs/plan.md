@@ -15,20 +15,23 @@ demo preparation, and buffer—not new features.
 
 ## Milestone 2 — Core AI flow end to end (75 min)
 
-- [ ] Add validated request/response schemas for the permitted risk inputs:
+- [x] Add validated request/response schemas for the permitted risk inputs:
       timer events, location, and button presses only.
-- [ ] Implement the backend Gemini call using structured JSON output:
+- [x] Implement the backend Gemini call using structured JSON output:
       risk level, reasons, and next action.
-- [ ] Add an endpoint that accepts a demo incident, records/queues the alert
+- [x] Add an endpoint that accepts a demo incident, records/queues the alert
       before requesting risk advice, and returns both results.
-- [ ] Show the result in a minimal frontend test view; keep Gemini credentials
+- [x] Show the result in a minimal frontend test view; keep Gemini credentials
       on the backend.
-- [ ] Test structured output, excluded sensitive fields, and fixed-instruction
+- [x] Test structured output, excluded sensitive fields, and fixed-instruction
       fallback when Gemini is unavailable.
-- [ ] Commit and push the working AI flow to `main`.
+- [x] Commit and push the working AI flow to `main`.
 
 **Done when:** a demo incident reaches the backend, the alert step precedes
 risk assessment, and the UI shows Gemini advice or the documented fallback.
+
+The alert queue is process-local for this milestone; Milestone 3 adds
+Supabase persistence.
 
 ## Milestone 3 — Supabase and demo fallback (60 min)
 

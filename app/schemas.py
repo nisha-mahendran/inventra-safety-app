@@ -1,0 +1,49 @@
+from datetime import datetime
+from typing import Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class TimerEvent(StrictModel):
+    event: Literal["started", "check_in", "missed", "expired"]
+    occurred_at: datetime
+
+
+class LocationSnapshot(StrictModel):
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    captured_at: datetime
+
+
+class ButtonPress(StrictModel):
+    button: Literal["sos", "cancel", "duress", "check_in", "respond"]
+    occurred_at: datetime
+
+
+class IncidentRequest(StrictModel):
+    timer_events: list[TimerEvent] = Field(default_factory=list, max_length=50)
+    location: LocationSnapshot | None = None
+    button_presses: list[ButtonPress] = Field(default_factory=list, max_length=50)
+
+
+class RiskAssessment(BaseModel):
+    risk_level: Literal["low", "medium", "high"]
+    reasons: list[str] = Field(min_length=1, max_length=5)
+    next_action: str
+
+
+class AlertReceipt(StrictModel):
+    incident_id: UUID
+    status: Literal["queued"]
+    queued_at: datetime
+
+
+class IncidentResponse(StrictModel):
+    alert: AlertReceipt
+    risk_assessment: RiskAssessment
+    risk_assessment_source: Literal["gemini", "fallback"]

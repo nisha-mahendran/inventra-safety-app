@@ -19,3 +19,10 @@ def test_root_serves_frontend_shell() -> None:
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/html")
     assert "<title>Calculator</title>" in response.text
+
+
+def test_static_assets_are_served() -> None:
+    response = client.get("/static/app.js")
+
+    assert response.status_code == 200
+    assert "api/incidents" in response.text
