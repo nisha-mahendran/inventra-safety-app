@@ -6,6 +6,8 @@ const contactsStatus = document.querySelector("#contacts-status");
 const contactList = document.querySelector("#contact-list");
 const incidentStatus = document.querySelector("#incident-status");
 const riskAssessment = document.querySelector("#risk-assessment");
+const attemptList = document.querySelector("#attempt-list");
+const closeIncidentButton = document.querySelector("#close-incident");
 
 const codes = {
   sos: "2580",
@@ -18,6 +20,28 @@ let expression = "0";
 let freshResult = false;
 let demoToken;
 let currentIncidentId;
+
+const attemptLabels = {
+  sending: "Sending",
+  accepted: "Accepted by Telegram",
+  responding: "Responding",
+  no_response: "No response",
+  failed: "Failed",
+};
+
+function incidentStatusText(record) {
+  const messages = {
+    queued: "Alert queued.",
+    sending: "Sending an alert to a trusted contact.",
+    accepted: "Telegram accepted the alert; a contact response has not been recorded.",
+    responding: "A trusted contact is responding.",
+    no_response: "No contact responded after the escalation rounds.",
+    failed: "Alert delivery failed.",
+    cancelled: "Alert cancelled.",
+    closed: `Incident closed by ${record.closed_by || "an authorized person"}.`,
+  };
+  return messages[record.status] || `Alert ${record.status}.`;
+}
 
 function renderDisplay(value = expression) {
   display.textContent = value;
@@ -229,27 +253,37 @@ function requestIncidentLocation(incidentId, token, silent = false) {
 }
 
 async function refreshIncident(incidentId, token) {
-  for (let attempt = 0; attempt < 10; attempt += 1) {
-    await new Promise((resolve) => window.setTimeout(resolve, 1000));
-    const response = await fetch(`/api/incidents/${incidentId}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (!response.ok) {
-      const error = await readError(response);
-      setStatus(error, true);
-      incidentStatus.textContent = error;
-      return;
-    }
+  const response = await fetch(`/api/incidents/${incidentId}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!response.ok) {
+    const error = await readError(response);
+    setStatus(error, true);
+    incidentStatus.textContent = error;
+    return;
+  }
 
-    const record = await response.json();
-    incidentStatus.textContent = `Alert ${record.status}.`;
-    if (record.risk_assessment) {
-      const assessment = record.risk_assessment;
-      riskAssessment.textContent =
-        `Risk: ${assessment.risk_level}. ${assessment.reasons.join(" ")} ` +
-        `Next: ${assessment.next_action}`;
-      return;
-    }
+  const record = await response.json();
+  incidentStatus.textContent = incidentStatusText(record);
+  closeIncidentButton.hidden = ["closed", "cancelled"].includes(record.status);
+  attemptList.replaceChildren();
+  for (const attempt of record.contact_attempts) {
+    const item = document.createElement("li");
+    const status = attemptLabels[attempt.status] || attempt.status;
+    const accepted =
+      attempt.accepted_at && attempt.status !== "accepted"
+        ? " (Telegram accepted)"
+        : "";
+    item.textContent =
+      `Round ${attempt.round_number}: ${attempt.contact_name} — ` +
+      `${status}${accepted}`;
+    attemptList.append(item);
+  }
+  if (record.risk_assessment) {
+    const assessment = record.risk_assessment;
+    riskAssessment.textContent =
+      `Risk: ${assessment.risk_level}. ${assessment.reasons.join(" ")} ` +
+      `Next: ${assessment.next_action}`;
   }
 }
 
@@ -423,6 +457,38 @@ document.querySelector(".keypad").addEventListener("click", (event) => {
 document.querySelector("#close-settings").addEventListener("click", () => {
   settingsPanel.hidden = true;
 });
+
+closeIncidentButton.addEventListener("click", async () => {
+  if (!currentIncidentId) {
+    return;
+  }
+  closeIncidentButton.disabled = true;
+  try {
+    const token = await getDemoToken();
+    const response = await fetch(`/api/incidents/${currentIncidentId}/close`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) {
+      throw new Error(await readError(response));
+    }
+    await refreshIncident(currentIncidentId, token);
+  } catch (error) {
+    incidentStatus.textContent =
+      error instanceof Error ? error.message : "The incident could not be closed.";
+    setStatus(incidentStatus.textContent, true);
+  } finally {
+    closeIncidentButton.disabled = false;
+  }
+});
+
+window.setInterval(() => {
+  if (currentIncidentId && demoToken) {
+    void refreshIncident(currentIncidentId, demoToken).catch((error) => {
+      console.error("Incident status could not be refreshed.", error);
+    });
+  }
+}, 10000);
 
 document.addEventListener("keydown", (event) => {
   if (/^\d$/.test(event.key) || [".", "+", "-", "*", "/", "="].includes(event.key)) {

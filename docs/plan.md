@@ -163,16 +163,24 @@ reported zero processed items.
 ### Milestone 8 — Multi-contact escalation and incident closure (2 hours)
 
 - **Tasks**
-  - Track each contact attempt and its delivery state; send to the next
+  - [x] Track each contact attempt and its delivery state; send to the next
     enabled, linked contact after 60 seconds without a response, for up to
     three rounds.
-  - Record Telegram acceptance separately from a contact response; show
+  - [x] Record Telegram acceptance separately from a contact response; show
     queued, accepted, responding, no response, and failed states. Do not call
     Telegram acceptance a read receipt.
-  - Make “I'm responding” stop further escalation. Let the user or an
+  - [x] Make “I'm responding” stop further escalation. Let the user or an
     authorized contact close the incident; record who closed it and stop
     escalation and location sharing.
-  - Extend the Milestone 7 scheduled endpoint for due escalation work.
+  - [x] Extend the Milestone 7 scheduled endpoint for due escalation work.
+- **Current code status:** Attempts are persisted in
+  `incident_contact_attempts`, and the existing authenticated scheduler
+  advances due attempts. Responses and user/contact closure stop later
+  escalation; closure records the actor and rejects location updates. The
+  contact page and user settings show per-contact delivery states.
+- **Validation:** Focused tests cover all three rounds, waiting for the
+  response deadline, responses at the escalation boundary, concurrent claims,
+  authorized closure, and no dispatch or location updates after closure.
 - **Estimate:** 2 hours.
 - **Done when:** escalation advances once per 60-second response window,
   stops immediately on response or closure, and the recorded status matches

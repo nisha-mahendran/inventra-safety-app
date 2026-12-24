@@ -133,6 +133,18 @@ def cancel_incident(
     return {"status": "cancelled"}
 
 
+@app.post("/api/incidents/{incident_id}/close")
+def close_user_incident(
+    incident_id: UUID, authorization: str | None = Header(default=None)
+) -> dict[str, str]:
+    _require_demo_user(authorization)
+    if not db_service.close_incident(incident_id, "user"):
+        if db_service.get_incident(incident_id) is None:
+            raise HTTPException(status_code=404, detail="Incident not found")
+        raise HTTPException(status_code=409, detail="Incident is already closed")
+    return {"status": "closed"}
+
+
 @app.post("/api/incidents/{incident_id}/location")
 def save_incident_location(
     incident_id: UUID,
@@ -166,6 +178,18 @@ def contact_respond(incident_id: UUID, token: str) -> dict[str, str]:
             )
         raise HTTPException(status_code=409, detail="Incident is not awaiting a response")
     return {"status": "responding"}
+
+
+@app.post("/api/contact/incidents/{incident_id}/close")
+def contact_close(incident_id: UUID, token: str) -> dict[str, str]:
+    _require_deployment_configuration()
+    if not db_service.close_contact_incident(incident_id, token):
+        if db_service.get_contact_incident(incident_id, token) is None:
+            raise HTTPException(
+                status_code=404, detail="Incident link is invalid or expired"
+            )
+        raise HTTPException(status_code=409, detail="Incident is already closed")
+    return {"status": "closed"}
 
 
 @app.post("/api/scheduler/process")

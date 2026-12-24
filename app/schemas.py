@@ -76,11 +76,41 @@ class IncidentEvent(StrictModel):
     data: dict[str, str | float]
 
 
+class ContactAttemptRecord(StrictModel):
+    attempt_number: int
+    round_number: int
+    contact_id: UUID
+    contact_name: str
+    status: Literal[
+        "sending",
+        "accepted",
+        "responding",
+        "no_response",
+        "failed",
+    ]
+    attempted_at: datetime
+    accepted_at: datetime | None = None
+    responded_at: datetime | None = None
+    response_deadline: datetime | None = None
+
+
 class IncidentRecord(StrictModel):
     incident_id: UUID
     created_at: datetime
-    status: Literal["queued", "cancelled", "sending", "delivered", "responding", "failed"]
+    status: Literal[
+        "queued",
+        "cancelled",
+        "sending",
+        "accepted",
+        "responding",
+        "no_response",
+        "failed",
+        "closed",
+    ]
     events: list[IncidentEvent]
+    contact_attempts: list[ContactAttemptRecord] = Field(default_factory=list)
     risk_assessment: RiskAssessment | None = None
     risk_assessment_source: Literal["gemini", "fallback"] | None = None
     cancel_deadline: datetime | None = None
+    closed_by: str | None = None
+    closed_at: datetime | None = None

@@ -2,6 +2,7 @@ import json
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -10,6 +11,7 @@ from supabase import Client, create_client
 from app.config import get_settings
 from app.schemas import (
     AlertReceipt,
+    ContactAttemptRecord,
     ContactRecord,
     IncidentEvent,
     IncidentRecord,
@@ -43,6 +45,7 @@ def _load_sample_data() -> tuple[dict[UUID, IncidentRecord], list[ContactRecord]
 _demo_incidents, _demo_contacts = _load_sample_data()
 _demo_incident_links: dict[str, tuple[UUID, UUID, datetime]] = {}
 _demo_contact_invites: dict[str, tuple[UUID, datetime]] = {}
+_demo_state_lock = Lock()
 
 
 def _client() -> Client | None:
@@ -148,8 +151,9 @@ def add_incident_location(
     if record is None or record.status not in {
         "queued",
         "sending",
-        "delivered",
+        "accepted",
         "responding",
+        "no_response",
     }:
         return False
 
@@ -168,8 +172,9 @@ def add_incident_location(
         if current is None or current.status not in {
             "queued",
             "sending",
-            "delivered",
+            "accepted",
             "responding",
+            "no_response",
         }:
             return False
         _demo_incidents[incident_id] = current.model_copy(
@@ -240,6 +245,7 @@ def get_incident(incident_id: UUID) -> IncidentRecord | None:
         client.table("incidents")
         .select(
             "id,created_at,status,risk_assessment,risk_assessment_source,cancel_deadline"
+            ",closed_by,closed_at"
         )
         .eq("id", str(incident_id))
         .limit(1)
@@ -257,17 +263,33 @@ def get_incident(incident_id: UUID) -> IncidentRecord | None:
         .order("occurred_at")
         .execute()
     )
+    attempt_result = (
+        client.table("incident_contact_attempts")
+        .select(
+            "attempt_number,round_number,contact_id,contact_name,status,"
+            "attempted_at,accepted_at,responded_at,response_deadline"
+        )
+        .eq("incident_id", str(incident_id))
+        .order("attempt_number")
+        .execute()
+    )
     risk_data = row["risk_assessment"]
     return IncidentRecord(
         incident_id=UUID(str(row["id"])),
         created_at=row["created_at"],
         status=row["status"],
         events=[IncidentEvent.model_validate(event) for event in event_result.data],
+        contact_attempts=[
+            ContactAttemptRecord.model_validate(attempt)
+            for attempt in attempt_result.data
+        ],
         risk_assessment=(
             RiskAssessment.model_validate(risk_data) if risk_data is not None else None
         ),
         risk_assessment_source=row["risk_assessment_source"],
         cancel_deadline=row["cancel_deadline"],
+        closed_by=row.get("closed_by"),
+        closed_at=row.get("closed_at"),
     )
 
 
@@ -285,9 +307,15 @@ def get_contacts() -> list[ContactRecord]:
     return [ContactRecord.model_validate(row) for row in result.data]
 
 
-def get_first_enabled_contact() -> ContactRecord | None:
-    contacts = [contact for contact in get_contacts() if contact.enabled]
-    return min(contacts, key=lambda contact: contact.priority, default=None)
+def get_linked_enabled_contacts() -> list[ContactRecord]:
+    return sorted(
+        (
+            contact
+            for contact in get_contacts()
+            if contact.enabled and contact.telegram_chat_id is not None
+        ),
+        key=lambda contact: contact.priority,
+    )
 
 
 def create_incident_contact_link(
@@ -377,16 +405,19 @@ def claim_alert_dispatch(incident_id: UUID) -> bool:
     now = datetime.now(timezone.utc)
     client = _client()
     if client is None:
-        record = _demo_incidents.get(incident_id)
-        if (
-            record is None
-            or record.status != "queued"
-            or record.cancel_deadline is None
-            or record.cancel_deadline > now
-        ):
-            return False
-        _demo_incidents[incident_id] = record.model_copy(update={"status": "sending"})
-        return True
+        with _demo_state_lock:
+            record = _demo_incidents.get(incident_id)
+            if (
+                record is None
+                or record.status != "queued"
+                or record.cancel_deadline is None
+                or record.cancel_deadline > now
+            ):
+                return False
+            _demo_incidents[incident_id] = record.model_copy(
+                update={"status": "sending"}
+            )
+            return True
 
     result = (
         client.table("incidents")
@@ -407,15 +438,24 @@ def get_due_incident_ids(now: datetime, limit: int = 100) -> list[UUID]:
             (
                 record
                 for record in _demo_incidents.values()
-                if record.status == "queued"
-                and record.cancel_deadline is not None
-                and record.cancel_deadline <= now
+                if (
+                    record.status == "queued"
+                    and record.cancel_deadline is not None
+                    and record.cancel_deadline <= now
+                )
+                or (
+                    record.status in {"accepted", "no_response"}
+                    and bool(record.contact_attempts)
+                    and record.contact_attempts[-1].status == "accepted"
+                    and record.contact_attempts[-1].response_deadline is not None
+                    and record.contact_attempts[-1].response_deadline <= now
+                )
             ),
-            key=lambda record: record.cancel_deadline,
+            key=lambda record: record.cancel_deadline or record.created_at,
         )
         return [record.incident_id for record in due_records[:limit]]
 
-    result = (
+    queued_result = (
         client.table("incidents")
         .select("id")
         .eq("status", "queued")
@@ -424,18 +464,259 @@ def get_due_incident_ids(now: datetime, limit: int = 100) -> list[UUID]:
         .limit(limit)
         .execute()
     )
-    return [UUID(str(row["id"])) for row in result.data]
+    attempts_result = (
+        client.table("incident_contact_attempts")
+        .select("incident_id")
+        .eq("status", "accepted")
+        .lte("response_deadline", now.isoformat())
+        .order("response_deadline")
+        .limit(limit)
+        .execute()
+    )
+    due_ids = [UUID(str(row["id"])) for row in queued_result.data]
+    due_ids.extend(UUID(str(row["incident_id"])) for row in attempts_result.data)
+    return list(dict.fromkeys(due_ids))[:limit]
+
+
+def create_contact_attempt(
+    incident_id: UUID,
+    contact: ContactRecord,
+    attempt_number: int,
+    round_number: int,
+) -> None:
+    attempted_at = datetime.now(timezone.utc)
+    attempt = ContactAttemptRecord(
+        attempt_number=attempt_number,
+        round_number=round_number,
+        contact_id=contact.id,
+        contact_name=contact.display_name,
+        status="sending",
+        attempted_at=attempted_at,
+    )
+    client = _client()
+    if client is None:
+        record = _demo_incidents.get(incident_id)
+        if record is None:
+            raise RuntimeError("Incident is missing from demo storage")
+        if any(
+            item.attempt_number == attempt_number
+            for item in record.contact_attempts
+        ):
+            raise RuntimeError("Contact attempt already exists")
+        _demo_incidents[incident_id] = record.model_copy(
+            update={"contact_attempts": [*record.contact_attempts, attempt]}
+        )
+        return
+
+    result = (
+        client.table("incident_contact_attempts")
+        .insert(
+            {
+                "incident_id": str(incident_id),
+                "attempt_number": attempt_number,
+                "round_number": round_number,
+                "contact_id": str(contact.id),
+                "contact_name": contact.display_name,
+                "status": "sending",
+                "attempted_at": attempted_at.isoformat(),
+            }
+        )
+        .select("attempt_number")
+        .execute()
+    )
+    if not result.data:
+        raise RuntimeError("Contact attempt was not saved to Supabase")
+
+
+def set_contact_attempt_status(
+    incident_id: UUID,
+    attempt_number: int,
+    status: Literal["accepted", "failed"],
+    response_deadline: datetime | None = None,
+) -> None:
+    accepted_at = datetime.now(timezone.utc) if status == "accepted" else None
+    client = _client()
+    if client is None:
+        record = _demo_incidents.get(incident_id)
+        if record is None:
+            raise RuntimeError("Incident is missing from demo storage")
+        attempts = list(record.contact_attempts)
+        index = next(
+            (
+                index
+                for index, attempt in enumerate(attempts)
+                if attempt.attempt_number == attempt_number
+            ),
+            None,
+        )
+        if index is None:
+            raise RuntimeError("Contact attempt is missing from demo storage")
+        if attempts[index].status == "responding" and status == "accepted":
+            attempts[index] = attempts[index].model_copy(
+                update={
+                    "accepted_at": accepted_at,
+                    "response_deadline": response_deadline,
+                }
+            )
+            _demo_incidents[incident_id] = record.model_copy(
+                update={"contact_attempts": attempts}
+            )
+            return
+        if attempts[index].status != "sending":
+            raise RuntimeError("Contact attempt is no longer sending")
+        attempts[index] = attempts[index].model_copy(
+            update={
+                "status": status,
+                "accepted_at": accepted_at,
+                "response_deadline": response_deadline,
+            }
+        )
+        _demo_incidents[incident_id] = record.model_copy(
+            update={"contact_attempts": attempts}
+        )
+        return
+
+    result = (
+        client.table("incident_contact_attempts")
+        .update(
+            {
+                "status": status,
+                "accepted_at": accepted_at.isoformat() if accepted_at else None,
+                "response_deadline": (
+                    response_deadline.isoformat() if response_deadline else None
+                ),
+            }
+        )
+        .eq("incident_id", str(incident_id))
+        .eq("attempt_number", str(attempt_number))
+        .eq("status", "sending")
+        .select("attempt_number")
+        .execute()
+    )
+    if not result.data and status == "accepted":
+        record = get_incident(incident_id)
+        if record is not None and any(
+            attempt.attempt_number == attempt_number
+            and attempt.status == "responding"
+            for attempt in record.contact_attempts
+        ):
+            result = (
+                client.table("incident_contact_attempts")
+                .update(
+                    {
+                        "accepted_at": (
+                            accepted_at.isoformat() if accepted_at else None
+                        ),
+                        "response_deadline": (
+                            response_deadline.isoformat()
+                            if response_deadline
+                            else None
+                        ),
+                    }
+                )
+                .eq("incident_id", str(incident_id))
+                .eq("attempt_number", str(attempt_number))
+                .eq("status", "responding")
+                .select("attempt_number")
+                .execute()
+            )
+    if not result.data:
+        record = get_incident(incident_id)
+        if (
+            status == "accepted"
+            and record is not None
+            and any(
+                attempt.attempt_number == attempt_number
+                and attempt.status == "responding"
+                for attempt in record.contact_attempts
+            )
+        ):
+            return
+        raise RuntimeError("Contact attempt status was not saved to Supabase")
+
+
+def claim_due_escalation(incident_id: UUID, now: datetime) -> bool:
+    client = _client()
+    if client is None:
+        with _demo_state_lock:
+            record = _demo_incidents.get(incident_id)
+            if record is None or record.status not in {"accepted", "no_response"}:
+                return False
+            if not record.contact_attempts:
+                return False
+            due_attempt = record.contact_attempts[-1]
+            if (
+                due_attempt.status != "accepted"
+                or due_attempt.response_deadline is None
+                or due_attempt.response_deadline > now
+            ):
+                return False
+            attempts = [
+                attempt.model_copy(update={"status": "no_response"})
+                if attempt.attempt_number == due_attempt.attempt_number
+                else attempt
+                for attempt in record.contact_attempts
+            ]
+            _demo_incidents[incident_id] = record.model_copy(
+                update={"status": "sending", "contact_attempts": attempts}
+            )
+            return True
+
+    attempt_result = (
+        client.table("incident_contact_attempts")
+        .select("attempt_number")
+        .eq("incident_id", str(incident_id))
+        .eq("status", "accepted")
+        .lte("response_deadline", now.isoformat())
+        .order("response_deadline")
+        .limit(1)
+        .execute()
+    )
+    if not attempt_result.data:
+        return False
+    attempt_number = attempt_result.data[0]["attempt_number"]
+    incident_result = (
+        client.table("incidents")
+        .update({"status": "no_response"})
+        .eq("id", str(incident_id))
+        .eq("status", "accepted")
+        .select("id")
+        .execute()
+    )
+    if not incident_result.data:
+        incident = get_incident(incident_id)
+        if incident is None or incident.status != "no_response":
+            return False
+
+    client.table("incident_contact_attempts").update(
+        {"status": "no_response"}
+    ).eq("incident_id", str(incident_id)).eq(
+        "attempt_number", str(attempt_number)
+    ).eq("status", "accepted").execute()
+    claim_result = (
+        client.table("incidents")
+        .update({"status": "sending"})
+        .eq("id", str(incident_id))
+        .eq("status", "no_response")
+        .select("id")
+        .execute()
+    )
+    return bool(claim_result.data)
 
 
 def set_incident_status(
     incident_id: UUID,
-    status: Literal["delivered", "responding", "failed"],
+    status: Literal["accepted", "no_response", "failed"],
 ) -> None:
     client = _client()
     if client is None:
         record = _demo_incidents.get(incident_id)
         if record is None:
             raise RuntimeError("Incident is missing from demo storage")
+        if record.status in {"closed", "responding"}:
+            return
+        if record.status != "sending":
+            raise RuntimeError("Incident is no longer being dispatched")
         _demo_incidents[incident_id] = record.model_copy(update={"status": status})
         return
 
@@ -443,34 +724,144 @@ def set_incident_status(
         client.table("incidents")
         .update({"status": status})
         .eq("id", str(incident_id))
+        .eq("status", "sending")
         .select("id")
         .execute()
     )
     if not result.data:
-        raise RuntimeError("Incident status was not saved to Supabase")
+        record = get_incident(incident_id)
+        if record is None or record.status not in {"closed", "responding"}:
+            raise RuntimeError("Incident status was not saved to Supabase")
 
 
 def respond_to_contact(incident_id: UUID, token: str) -> bool:
     access = get_contact_incident(incident_id, token)
-    if access is None or access[0].status != "delivered":
+    if access is None or access[0].status not in {
+        "accepted",
+        "no_response",
+        "sending",
+    }:
         return False
+    return _mark_contact_responding(incident_id, access[1])
+
+
+def _mark_contact_responding(
+    incident_id: UUID, contact: ContactRecord
+) -> bool:
+    incident = get_incident(incident_id)
+    if incident is None or incident.status not in {
+        "accepted",
+        "no_response",
+        "sending",
+    }:
+        return False
+    matching_attempts = [
+        attempt
+        for attempt in incident.contact_attempts
+        if attempt.contact_id == contact.id
+        and attempt.status in {"sending", "accepted", "no_response"}
+    ]
+    if not matching_attempts:
+        return False
+
     client = _client()
     if client is None:
-        record = _demo_incidents[incident_id]
-        _demo_incidents[incident_id] = record.model_copy(
-            update={"status": "responding"}
+        with _demo_state_lock:
+            current = _demo_incidents.get(incident_id)
+            if current is None or current.status not in {
+                "accepted",
+                "no_response",
+                "sending",
+            }:
+                return False
+            attempts = [
+                attempt.model_copy(
+                    update={
+                        "status": "responding",
+                        "responded_at": datetime.now(timezone.utc),
+                    }
+                )
+                if attempt.contact_id == contact.id
+                and attempt.status in {"sending", "accepted", "no_response"}
+                else attempt
+                for attempt in current.contact_attempts
+            ]
+            _demo_incidents[incident_id] = current.model_copy(
+                update={"status": "responding", "contact_attempts": attempts}
+            )
+            return True
+
+    attempt_updated = False
+    for attempt in matching_attempts:
+        result = (
+            client.table("incident_contact_attempts")
+            .update(
+                {
+                    "status": "responding",
+                    "responded_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            .eq("incident_id", str(incident_id))
+            .eq("attempt_number", str(attempt.attempt_number))
+            .eq("status", attempt.status)
+            .select("attempt_number")
+            .execute()
         )
-        return True
+        if result.data:
+            attempt_updated = True
+    if not attempt_updated:
+        return False
+
+    for status in ("accepted", "no_response", "sending"):
+        result = (
+            client.table("incidents")
+            .update({"status": "responding"})
+            .eq("id", str(incident_id))
+            .eq("status", status)
+            .select("id")
+            .execute()
+        )
+        if result.data:
+            return True
+    return False
+
+
+def close_incident(incident_id: UUID, actor: str) -> bool:
+    now = datetime.now(timezone.utc)
+    client = _client()
+    if client is None:
+        with _demo_state_lock:
+            record = _demo_incidents.get(incident_id)
+            if record is None or record.status in {"closed", "cancelled"}:
+                return False
+            _demo_incidents[incident_id] = record.model_copy(
+                update={"status": "closed", "closed_by": actor, "closed_at": now}
+            )
+            return True
 
     result = (
         client.table("incidents")
-        .update({"status": "responding"})
+        .update(
+            {
+                "status": "closed",
+                "closed_by": actor,
+                "closed_at": now.isoformat(),
+            }
+        )
         .eq("id", str(incident_id))
-        .eq("status", "delivered")
+        .neq("status", "closed")
+        .neq("status", "cancelled")
         .select("id")
         .execute()
     )
     return bool(result.data)
+
+
+def close_contact_incident(incident_id: UUID, token: str) -> bool:
+    access = get_contact_incident(incident_id, token)
+    if access is None:
+        return False
+    return close_incident(incident_id, f"contact:{access[1].id}")
 
 
 def create_contact_invite(contact_id: UUID) -> tuple[str, datetime] | None:
@@ -549,17 +940,13 @@ def mark_responding_from_telegram(incident_id: UUID, chat_id: str) -> bool:
         return False
     client = _client()
     if client is None:
-        record = _demo_incidents.get(incident_id)
         has_link = any(
             link[0] == incident_id and link[1] == contact.id and link[2] > datetime.now(timezone.utc)
             for link in _demo_incident_links.values()
         )
-        if record is None or record.status != "delivered" or not has_link:
+        if not has_link:
             return False
-        _demo_incidents[incident_id] = record.model_copy(
-            update={"status": "responding"}
-        )
-        return True
+        return _mark_contact_responding(incident_id, contact)
 
     link_result = (
         client.table("incident_contact_links")
@@ -572,12 +959,4 @@ def mark_responding_from_telegram(incident_id: UUID, chat_id: str) -> bool:
     )
     if not link_result.data:
         return False
-    update_result = (
-        client.table("incidents")
-        .update({"status": "responding"})
-        .eq("id", str(incident_id))
-        .eq("status", "delivered")
-        .select("id")
-        .execute()
-    )
-    return bool(update_result.data)
+    return _mark_contact_responding(incident_id, contact)

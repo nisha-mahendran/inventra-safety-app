@@ -1,10 +1,11 @@
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 from uuid import UUID
 
 from app.config import get_settings
 from app.schemas import (
+    ContactRecord,
     IncidentRecord,
     IncidentRequest,
     IncidentResponse,
@@ -16,6 +17,8 @@ from app.services.telegram_service import TelegramDeliveryError, send_alert
 
 
 logger = logging.getLogger(__name__)
+_RESPONSE_WINDOW = timedelta(seconds=60)
+_MAX_ESCALATION_ROUNDS = 3
 
 
 def queue_incident(incident: IncidentRequest) -> IncidentResponse:
@@ -26,57 +29,133 @@ def queue_incident(incident: IncidentRequest) -> IncidentResponse:
 async def process_due_incidents() -> int:
     processed = 0
     for incident_id in db_service.get_due_incident_ids(datetime.now(timezone.utc)):
-        if not db_service.claim_alert_dispatch(incident_id):
+        record = db_service.get_incident(incident_id)
+        if record is None:
             continue
-        await _dispatch_claimed_incident(incident_id)
-        processed += 1
+        if record.status == "queued":
+            if not db_service.claim_alert_dispatch(incident_id):
+                continue
+            await _dispatch_claimed_incident(incident_id)
+            processed += 1
+        elif record.status in {"accepted", "no_response"}:
+            if not db_service.claim_due_escalation(
+                incident_id, datetime.now(timezone.utc)
+            ):
+                continue
+            await _dispatch_escalation(incident_id)
+            processed += 1
     return processed
 
 
 async def _dispatch_claimed_incident(incident_id: UUID) -> None:
     record = db_service.get_incident(incident_id)
-    if record is None or record.status != "sending":
+    if record is None:
         raise RuntimeError("Claimed incident is missing from storage")
+    if record.status in {"closed", "responding"}:
+        return
+    if record.status != "sending":
+        raise RuntimeError("Claimed incident is no longer being dispatched")
     incident = _incident_request_from_record(record)
-    contact = db_service.get_first_enabled_contact()
-    if contact is None or contact.telegram_chat_id is None:
+    contacts = db_service.get_linked_enabled_contacts()
+    if not contacts:
         db_service.set_incident_status(incident_id, "failed")
         logger.error(
             "Incident %s could not be delivered: no linked Telegram contact",
             incident_id,
         )
     else:
-        token, _ = db_service.create_incident_contact_link(
-            incident_id, contact.id
-        )
-        settings = get_settings()
-        link = (
-            f"{settings.app_base_url.rstrip('/')}/contact/{incident_id}"
-            f"#token={quote(token, safe='')}"
-        )
-        message = _alert_message(incident_id, incident, link)
-        if settings.telegram_bot_token is None:
-            db_service.set_incident_status(incident_id, "failed")
-            logger.error(
-                "Incident %s could not be delivered: Telegram bot is not configured",
-                incident_id,
-            )
-        else:
-            try:
-                await send_alert(
-                    settings.telegram_bot_token,
-                    contact.telegram_chat_id,
-                    message,
-                    str(incident_id),
-                )
-            except TelegramDeliveryError:
-                db_service.set_incident_status(incident_id, "failed")
-                logger.exception("Telegram delivery failed for incident %s", incident_id)
-            else:
-                db_service.set_incident_status(incident_id, "delivered")
+        await _send_contact_attempt(incident_id, incident, contacts[0], 1, 1)
 
     assessment, source = assess_risk(incident)
     db_service.save_risk_assessment(incident_id, assessment, source)
+
+
+async def _dispatch_escalation(incident_id: UUID) -> None:
+    record = db_service.get_incident(incident_id)
+    if record is None or record.status != "sending":
+        return
+    contacts = db_service.get_linked_enabled_contacts()
+    attempts = record.contact_attempts
+    next_attempt_number = max(
+        (attempt.attempt_number for attempt in attempts), default=0
+    ) + 1
+    if not contacts or next_attempt_number > len(contacts) * _MAX_ESCALATION_ROUNDS:
+        db_service.set_incident_status(incident_id, "no_response")
+        return
+
+    contact_index = (next_attempt_number - 1) % len(contacts)
+    round_number = (next_attempt_number - 1) // len(contacts) + 1
+    await _send_contact_attempt(
+        incident_id,
+        _incident_request_from_record(record),
+        contacts[contact_index],
+        next_attempt_number,
+        round_number,
+    )
+
+
+async def _send_contact_attempt(
+    incident_id: UUID,
+    incident: IncidentRequest,
+    contact: ContactRecord,
+    attempt_number: int,
+    round_number: int,
+) -> None:
+    if contact.telegram_chat_id is None:
+        raise RuntimeError("Only linked contacts can receive alert attempts")
+    db_service.create_contact_attempt(
+        incident_id, contact, attempt_number, round_number
+    )
+    token, _ = db_service.create_incident_contact_link(incident_id, contact.id)
+    record = db_service.get_incident(incident_id)
+    if record is None:
+        raise RuntimeError("Incident is missing before Telegram delivery")
+    if record.status in {"closed", "responding"}:
+        db_service.set_contact_attempt_status(
+            incident_id, attempt_number, "failed"
+        )
+        return
+    if record.status != "sending":
+        raise RuntimeError("Incident is no longer being dispatched")
+    settings = get_settings()
+    link = (
+        f"{settings.app_base_url.rstrip('/')}/contact/{incident_id}"
+        f"#token={quote(token, safe='')}"
+    )
+    message = _alert_message(incident_id, incident, link)
+    if settings.telegram_bot_token is None:
+        db_service.set_contact_attempt_status(
+            incident_id, attempt_number, "failed"
+        )
+        db_service.set_incident_status(incident_id, "failed")
+        logger.error(
+            "Incident %s could not be delivered: Telegram bot is not configured",
+            incident_id,
+        )
+        return
+
+    try:
+        await send_alert(
+            settings.telegram_bot_token,
+            contact.telegram_chat_id,
+            message,
+            str(incident_id),
+        )
+    except TelegramDeliveryError:
+        db_service.set_contact_attempt_status(
+            incident_id, attempt_number, "failed"
+        )
+        db_service.set_incident_status(incident_id, "failed")
+        logger.exception("Telegram delivery failed for incident %s", incident_id)
+    else:
+        accepted_at = datetime.now(timezone.utc)
+        db_service.set_contact_attempt_status(
+            incident_id,
+            attempt_number,
+            "accepted",
+            accepted_at + _RESPONSE_WINDOW,
+        )
+        db_service.set_incident_status(incident_id, "accepted")
 
 
 def _incident_request_from_record(record: IncidentRecord) -> IncidentRequest:

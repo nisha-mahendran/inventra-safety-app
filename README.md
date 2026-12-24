@@ -127,10 +127,10 @@ Do not use real personal data in the demo.
 For Telegram delivery, configure all three Telegram variables, set
 `APP_BASE_URL` to the deployed app URL, configure the bot webhook at
 `<APP_BASE_URL>/api/telegram/webhook` with the same webhook secret, and link
-the first-priority contact to the bot before testing an alert. The contact
-must open a fresh invite link and press Start. Set the webhook using the
-configured bot token and webhook secret (PowerShell prompts keep them out of
-the command history):
+each enabled contact to the bot before testing escalation. Each contact must
+open a fresh invite link and press Start. Set the webhook using the configured
+bot token and webhook secret (PowerShell prompts keep them out of the command
+history):
 
 ```powershell
 $base = "https://inventra-safety-app.vercel.app"
@@ -152,12 +152,21 @@ $base = "https://inventra-safety-app.vercel.app"
 $session = Invoke-RestMethod -Method Post -Uri "$base/api/demo/session"
 $headers = @{ Authorization = "Bearer $($session.access_token)" }
 $contacts = Invoke-RestMethod -Method Get -Uri "$base/api/contacts" -Headers $headers
-$invite = Invoke-RestMethod -Method Post -Uri "$base/api/contacts/$($contacts[0].id)/telegram-invite" -Headers $headers
-$invite.url
+foreach ($contact in $contacts | Where-Object { $_.enabled }) {
+    $invite = Invoke-RestMethod -Method Post -Uri "$base/api/contacts/$($contact.id)/telegram-invite" -Headers $headers
+    Write-Output "$($contact.display_name): $($invite.url)"
+}
 ```
 
 Telegram delivery is not simulated when credentials are missing; an alert
 queues, then its delivery status becomes failed.
+
+Telegram acceptance means the bot API accepted a message, not that a contact
+read it. If no contact responds within 60 seconds, the scheduler sends the
+alert to the next enabled, linked contact, cycling through the contacts for up
+to three rounds. A contact response stops further escalation. The user or an
+authorized contact can close the incident; closure records the actor and stops
+later escalation and location updates.
 
 On Vercel, configure these values in the project's environment-variable
 settings and enable Vercel's [system environment
@@ -174,9 +183,11 @@ documentation](https://vercel.com/docs/functions/runtimes/python).
    as described above. Enter `2580 =` to queue an SOS; entering `1357 =`
    during the five-second cancellation window cancels it. The scheduled
    processor sends due alerts on its next poll.
-3. After dispatch, open the contact link from the Telegram message and select
-   **I'm responding**. Open Settings with `1234 =` to view contacts and the
-   latest incident risk advice.
+3. Ignore the first contact alert for 60 seconds to verify that the next
+   linked contact receives it. Open that contact link and select
+   **I'm responding**; the UI should report a response, and no later rounds
+   should be sent. Either that contact or the user can close the incident.
+   Open Settings with `1234 =` to view attempt status and risk advice.
 4. Enter `9999 =` to trigger a duress alert. The calculator continues to show
    the normal result (`9999`) and completion state; the alert is queued without
    changing the visible calculator status.
@@ -192,8 +203,9 @@ response is `{"status":"healthy"}`.
 
 - This demo has no real sign-up. User sessions and contact access are demo
   flows, not a complete account system.
-- Only the first enabled contact is notified. Multi-contact escalation,
-  check-in timers, and repeated location updates are not implemented.
+- Multi-contact escalation is limited to enabled, Telegram-linked contacts
+  and three rounds. A Telegram API acceptance is not a read receipt. Check-in
+  timers and repeated location updates are not implemented.
 - SOS delivery depends on Supabase Cron and can arrive after the five-second
   cutoff because scheduler and HTTP timing vary. The local in-memory fallback
   does not run a scheduler and is not durable.

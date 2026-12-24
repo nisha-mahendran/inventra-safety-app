@@ -188,6 +188,34 @@ h1 {
   padding-left: 1.1rem;
 }
 
+.contact-action {
+  margin: 0 0.5rem 0.5rem 0;
+  padding: 0.7rem 1rem;
+  border: 1px solid #e6e8eb;
+  border-radius: 0.75rem;
+  background: var(--key-surface);
+  color: var(--text);
+  cursor: pointer;
+  font: inherit;
+}
+
+.contact-action:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.contact-action:focus-visible {
+  outline: 3px solid #174ea6;
+  outline-offset: 2px;
+}
+
+#attempt-list {
+  padding-left: 1.25rem;
+  color: #4b5057;
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
 [hidden] {
   display: none !important;
 }

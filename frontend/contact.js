@@ -2,8 +2,37 @@ const statusMessage = document.querySelector("#status");
 const locationMessage = document.querySelector("#location");
 const instructionsMessage = document.querySelector("#instructions");
 const respondButton = document.querySelector("#respond-button");
+const closeButton = document.querySelector("#close-button");
+const attemptList = document.querySelector("#attempt-list");
 const incidentId = window.location.pathname.split("/").pop();
 const token = new URLSearchParams(window.location.hash.slice(1)).get("token");
+
+const attemptLabels = {
+  sending: "Sending",
+  accepted: "Accepted by Telegram",
+  responding: "Responding",
+  no_response: "No response",
+  failed: "Failed",
+};
+
+function statusText(incident) {
+  if (incident.status === "responding") {
+    return "A trusted contact is responding.";
+  }
+  if (incident.status === "accepted") {
+    return "Telegram accepted the alert; a contact response has not been recorded.";
+  }
+  if (incident.status === "no_response") {
+    return "No contact responded after the escalation rounds.";
+  }
+  if (incident.status === "failed") {
+    return "Alert delivery failed.";
+  }
+  if (incident.status === "closed") {
+    return `Incident closed by ${incident.closed_by || "an authorized person"}.`;
+  }
+  return `Incident status: ${incident.status}.`;
+}
 
 async function showIncident() {
   if (!token) {
@@ -12,6 +41,7 @@ async function showIncident() {
     return;
   }
 
+  delete statusMessage.dataset.error;
   const response = await fetch(
     `/api/contact/incidents/${encodeURIComponent(incidentId)}?token=${encodeURIComponent(token)}`,
   );
@@ -28,38 +58,66 @@ async function showIncident() {
     : "No location was shared.";
   instructionsMessage.textContent =
     "Contact the user and follow your emergency plan.";
-  statusMessage.textContent =
-    incident.status === "responding"
-      ? "A contact is responding."
-      : incident.status === "delivered"
-        ? "Please respond to this alert."
-        : `Incident status: ${incident.status}.`;
-  respondButton.hidden = incident.status !== "delivered";
+  statusMessage.textContent = statusText(incident);
+  attemptList.replaceChildren();
+  for (const attempt of incident.contact_attempts) {
+    const item = document.createElement("li");
+    const status = attemptLabels[attempt.status] || attempt.status;
+    const accepted =
+      attempt.accepted_at && attempt.status !== "accepted"
+        ? " (Telegram accepted)"
+        : "";
+    item.textContent =
+      `Round ${attempt.round_number}: ${attempt.contact_name} — ` +
+      `${status}${accepted}`;
+    attemptList.append(item);
+  }
+  respondButton.hidden = !["accepted", "no_response", "sending"].includes(
+    incident.status,
+  );
+  closeButton.hidden = ["closed", "cancelled"].includes(incident.status);
 }
 
-respondButton.addEventListener("click", async () => {
-  respondButton.disabled = true;
+async function postAction(button, action, successMessage) {
+  button.disabled = true;
   try {
     const response = await fetch(
-      `/api/contact/incidents/${encodeURIComponent(incidentId)}/respond?token=${encodeURIComponent(token)}`,
+      `/api/contact/incidents/${encodeURIComponent(incidentId)}/${action}?token=${encodeURIComponent(token)}`,
       { method: "POST" },
     );
     const body = await response.json();
     if (!response.ok) {
-      throw new Error(body.detail || "Your response could not be saved.");
+      throw new Error(body.detail || "The action could not be saved.");
     }
-    statusMessage.textContent = "Thank you. Your response was recorded.";
-    respondButton.hidden = true;
+    statusMessage.textContent = successMessage;
+    await showIncident();
   } catch (error) {
     statusMessage.textContent =
-      error instanceof Error ? error.message : "Your response could not be saved.";
+      error instanceof Error ? error.message : "The action could not be saved.";
     statusMessage.dataset.error = "true";
-    respondButton.disabled = false;
+    button.disabled = false;
   }
-});
+}
+
+respondButton.addEventListener("click", () =>
+  void postAction(respondButton, "respond", "Thank you. Your response was recorded."),
+);
+closeButton.addEventListener("click", () =>
+  void postAction(closeButton, "close", "The incident was closed."),
+);
 
 showIncident().catch((error) => {
   statusMessage.textContent =
     error instanceof Error ? error.message : "The incident could not be loaded.";
   statusMessage.dataset.error = "true";
 });
+
+window.setInterval(() => {
+  if (token) {
+    void showIncident().catch((error) => {
+      statusMessage.textContent =
+        error instanceof Error ? error.message : "The incident could not be loaded.";
+      statusMessage.dataset.error = "true";
+    });
+  }
+}, 10000);
