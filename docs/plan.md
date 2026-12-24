@@ -110,15 +110,20 @@ without Supabase, and the signing secret was process-local without
 
 **Current code status:** The alert stores a server-side due time and is
 processed by the authenticated scheduler endpoint with a conditional
-Supabase claim. The local suite passes all 25 tests. Production `/` and
-`/health` return HTTP 200, and the scheduler rejects unauthenticated calls.
-The first authenticated Cron calls exposed missing `service_role` table
-privileges; those grants are now in the schema and applied to Supabase. The
-one-second Cron job is active again, and recent scheduled HTTP calls return
-200 with no due incidents. Invite creation now succeeds, but the first
-enabled contact remains unlinked and no Telegram webhook callback is visible
-in Vercel logs. No live test alert has been sent, so delivery timing remains
-unmeasured.
+Supabase claim. All 25 local tests pass. Production `/` and `/health` return
+HTTP 200, and the scheduler rejects unauthenticated calls. Missing
+`service_role` table privileges were fixed in the schema and applied to
+Supabase. The one-second Cron job is active and returns HTTP 200.
+
+In one controlled deployed test, the incident was queued at
+`2026-12-24 04:30:40.920 UTC`, with a persisted deadline of
+`04:30:45.920 UTC`. Cron started the dispatching request at
+`04:30:46.976 UTC`; its HTTP response reported `{"processed":1}` at
+`04:30:47.301 UTC` (1.381 seconds after the deadline). The API first exposed
+the accepted `delivered` status at `04:30:52.894 UTC` (6.974 seconds after
+the deadline, including polling/HTTP observation delay). This is one observed
+run, not a delivery guarantee. The incident was claimed once; later polls
+reported zero processed items.
 
 - **Tasks**
   - [x] Require stable `ACCESS_TOKEN_SECRET` and Supabase persistence for deployed
@@ -133,8 +138,8 @@ unmeasured.
   - [x] Keep the five-second cancellation cutoff server-side and document a
     Supabase Cron poll at one-second intervals, which current Supabase Cron
     documentation supports.
-  - [ ] Measure deployed scheduler/HTTP jitter and state the observed delivery
-    timing; do not claim zero-delay dispatch.
+  - [x] Measure deployed scheduler/HTTP jitter and state the observed
+    delivery timing; do not claim zero-delay dispatch.
 - **Automated checks**
   - [x] Test scheduler authentication, due-only processing, atomic claims,
     repeated invocations, and deployed configuration guards.
