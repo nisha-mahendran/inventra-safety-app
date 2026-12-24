@@ -5,6 +5,7 @@ share a location snapshot with a linked trusted contact, and request optional
 Gemini risk advice. It is a prototype, not an emergency service.
 
 Live demo: https://inventra-safety-app.vercel.app/
+demo video: https://drive.google.com/file/d/1xSPzI4L_Bw3oyJfPcio43cOD8vEuwIW5/view?usp=drivesdk
 
 ## System Architecture
 
