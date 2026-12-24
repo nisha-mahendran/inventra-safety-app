@@ -108,11 +108,15 @@ waited five seconds in a FastAPI background task; demo state was process-local
 without Supabase, and the signing secret was process-local without
 `ACCESS_TOKEN_SECRET`.
 
-**Current code status:** The alert now stores a server-side due time and is
+**Current code status:** The alert stores a server-side due time and is
 processed by the authenticated scheduler endpoint with a conditional
-Supabase claim. The local test suite passes, but the deployed scheduler has
-not been configured or timing-tested; the two release checks below remain
-open.
+Supabase claim. The local test suite passes. Production `/` and `/health`
+return HTTP 200, and an unauthenticated scheduler request is rejected. The
+one-second Supabase Cron job and Vault entries were configured, but its
+authenticated requests returned HTTP 500, so the job is paused while the
+runtime error is diagnosed. The first enabled contact is not linked to
+Telegram, so no live test alert has been sent and delivery timing is
+unmeasured; both release checks remain open.
 
 - **Tasks**
   - [x] Require stable `ACCESS_TOKEN_SECRET` and Supabase persistence for deployed
