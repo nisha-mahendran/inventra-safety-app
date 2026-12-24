@@ -52,12 +52,30 @@ async function showIncident() {
     return;
   }
 
-  const location = incident.events.find((item) => item.event_type === "location");
+  const location = incident.events
+    .filter((item) => item.event_type === "location")
+    .sort((left, right) => new Date(right.occurred_at) - new Date(left.occurred_at))[0];
   locationMessage.textContent = location
-    ? `Last shared location: ${location.data.latitude}, ${location.data.longitude}`
+    ? `Last shared location: ${location.data.latitude}, ${location.data.longitude} ` +
+      `(captured at ${new Date(location.occurred_at).toLocaleString()})`
     : "No location was shared.";
-  instructionsMessage.textContent =
-    "Contact the user and follow your emergency plan.";
+  const missedTimer = incident.events.find(
+    (item) =>
+      item.event_type === "timer" &&
+      item.data.event === "missed" &&
+      item.data.reachability,
+  );
+  if (missedTimer) {
+    const reachability =
+      missedTimer.data.reachability === "unreachable"
+        ? "The user's app has not sent a signal for at least 60 seconds."
+        : "The user's app sent a signal within the last 60 seconds.";
+    instructionsMessage.textContent =
+      `${reachability} Contact the user and follow your emergency plan.`;
+  } else {
+    instructionsMessage.textContent =
+      "Contact the user and follow your emergency plan.";
+  }
   statusMessage.textContent = statusText(incident);
   attemptList.replaceChildren();
   for (const attempt of incident.contact_attempts) {

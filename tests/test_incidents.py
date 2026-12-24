@@ -1376,3 +1376,237 @@ def test_supabase_credentials_must_be_configured_together() -> None:
     settings = Settings(supabase_url="", supabase_service_role_key="")
     assert settings.supabase_url is None
     assert settings.supabase_service_role_key is None
+
+
+def test_check_in_timer_requires_user_session_and_records_confirmations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        db_service,
+        "get_settings",
+        lambda: Settings(supabase_url=None, supabase_service_role_key=None),
+    )
+    monkeypatch.setattr(main, "get_settings", lambda: Settings())
+    monkeypatch.setattr(
+        db_service,
+        "_demo_check_in_timer",
+        {
+            "status": "idle",
+            "deadline": None,
+            "last_heartbeat_at": None,
+            "duration_minutes": None,
+            "generation": None,
+            "incident_id": None,
+            "events": [],
+        },
+    )
+    client = TestClient(main.app)
+    assert client.post(
+        "/api/check-in-timer", json={"duration_minutes": 15}
+    ).status_code == 401
+
+    token = client.post("/api/demo/session").json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    started = client.post(
+        "/api/check-in-timer",
+        json={"duration_minutes": 15},
+        headers=headers,
+    )
+    assert started.status_code == 200
+    assert started.json()["status"] == "active"
+    assert client.post(
+        "/api/check-in-timer",
+        json={"duration_minutes": 10},
+        headers=headers,
+    ).status_code == 409
+    assert db_service.expire_due_check_in_timer(datetime.now(timezone.utc), 60) == []
+
+    confirmed = client.post("/api/check-in-timer/confirm", headers=headers)
+    assert confirmed.status_code == 200
+    assert confirmed.json()["deadline"] > started.json()["deadline"]
+    assert client.post("/api/check-in-timer/heartbeat", headers=headers).json() == {
+        "status": "recorded"
+    }
+    assert [
+        event["event"] for event in db_service._demo_check_in_timer["events"]
+    ] == ["started", "check_in"]
+    db_service._demo_check_in_timer["deadline"] = (
+        datetime.now(timezone.utc) - timedelta(seconds=1)
+    )
+    assert client.post("/api/check-in-timer/confirm", headers=headers).status_code == 409
+    assert client.post("/api/check-in-timer/cancel", headers=headers).status_code == 409
+
+
+@pytest.mark.parametrize(
+    ("heartbeat_age", "expected_reachability"),
+    [(59, "reachable"), (60, "unreachable"), (61, "unreachable")],
+)
+def test_check_in_expiry_records_reachability_and_is_idempotent(
+    monkeypatch: pytest.MonkeyPatch,
+    heartbeat_age: int,
+    expected_reachability: str,
+) -> None:
+    monkeypatch.setattr(
+        db_service,
+        "get_settings",
+        lambda: Settings(supabase_url=None, supabase_service_role_key=None),
+    )
+    monkeypatch.setattr(db_service, "_demo_incidents", {})
+    monkeypatch.setattr(
+        db_service,
+        "_demo_check_in_timer",
+        {
+            "status": "idle",
+            "deadline": None,
+            "last_heartbeat_at": None,
+            "duration_minutes": None,
+            "generation": None,
+            "incident_id": None,
+            "events": [],
+        },
+    )
+    db_service.start_check_in_timer(5)
+    now = datetime.now(timezone.utc)
+    db_service._demo_check_in_timer["deadline"] = now - timedelta(seconds=1)
+    db_service._demo_check_in_timer["last_heartbeat_at"] = now - timedelta(
+        seconds=heartbeat_age
+    )
+
+    expired = db_service.expire_due_check_in_timer(now, 60)
+
+    assert len(expired) == 1
+    record = db_service.get_incident(expired[0])
+    assert record is not None
+    missed = next(
+        event
+        for event in record.events
+        if event.event_type == "timer" and event.data["event"] == "missed"
+    )
+    assert missed.data["reachability"] == expected_reachability
+    assert any(
+        event.event_type == "timer" and event.data["event"] == "expired"
+        for event in record.events
+    )
+    assert not any(event.event_type == "location" for event in record.events)
+    assert db_service.expire_due_check_in_timer(now, 60) == []
+
+
+def test_missed_check_in_alert_includes_last_location_timestamp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        db_service,
+        "get_settings",
+        lambda: Settings(supabase_url=None, supabase_service_role_key=None),
+    )
+    monkeypatch.setattr(
+        db_service,
+        "_demo_check_in_timer",
+        {
+            "status": "idle",
+            "deadline": None,
+            "last_heartbeat_at": None,
+            "duration_minutes": None,
+            "generation": None,
+            "incident_id": None,
+            "events": [],
+        },
+    )
+    monkeypatch.setattr(
+        logic,
+        "get_settings",
+        lambda: Settings(
+            telegram_bot_token="test-token",
+            app_base_url="https://demo.example",
+        ),
+    )
+    contact = ContactRecord(
+        id=UUID("c8052490-d3db-4b44-85ce-a15050d80c24"),
+        display_name="Maya Patel",
+        relationship="Sister",
+        priority=1,
+        telegram_chat_id="12345",
+    )
+    monkeypatch.setattr(db_service, "get_linked_enabled_contacts", lambda: [contact])
+    monkeypatch.setattr(db_service, "_demo_incidents", {})
+    location = LocationSnapshot(
+        latitude=37.7749,
+        longitude=-122.4194,
+        captured_at="2026-12-24T04:00:00Z",
+    )
+    db_service.create_queued_incident(IncidentRequest(location=location))
+    db_service.start_check_in_timer(1)
+    now = datetime.now(timezone.utc)
+    db_service._demo_check_in_timer["deadline"] = now - timedelta(seconds=1)
+    db_service._demo_check_in_timer["last_heartbeat_at"] = now - timedelta(seconds=61)
+    sent_messages: list[str] = []
+
+    async def fake_send_alert(
+        bot_token: str, chat_id: str, message: str, incident_id: str
+    ) -> None:
+        sent_messages.append(message)
+
+    monkeypatch.setattr(logic, "send_alert", fake_send_alert)
+    monkeypatch.setattr(
+        logic,
+        "assess_risk",
+        lambda _: (
+            RiskAssessment(
+                risk_level="high",
+                reasons=["A check-in was missed."],
+                next_action="Contact the user.",
+            ),
+            "fallback",
+        ),
+    )
+
+    processed = asyncio.run(logic.process_due_incidents())
+
+    assert processed == 1
+    assert len(sent_messages) == 1
+    assert "User status: unreachable" in sent_messages[0]
+    assert "Last known location: 37.7749, -122.4194" in sent_messages[0]
+    assert "captured at 2026-12-24T04:00:00+00:00" in sent_messages[0]
+    assert db_service.get_check_in_timer().status == "expired"
+
+
+def test_supabase_timer_expiry_uses_scheduler_rpc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    incident_id = UUID("574906f2-bca3-465f-ad0a-c74cf60d48cd")
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    class FakeClient:
+        def rpc(
+            self, name: str, parameters: dict[str, object]
+        ) -> SimpleNamespace:
+            calls.append((name, parameters))
+            return SimpleNamespace(
+                execute=lambda: SimpleNamespace(
+                    data=[{"incident_id": str(incident_id)}]
+                )
+            )
+
+    monkeypatch.setattr(
+        db_service,
+        "get_settings",
+        lambda: Settings(
+            supabase_url="https://example.supabase.co",
+            supabase_service_role_key="test-key",
+        ),
+    )
+    monkeypatch.setattr(db_service, "create_client", lambda *_: FakeClient())
+    now = datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc)
+
+    result = db_service.expire_due_check_in_timer(now, 60)
+
+    assert result == [incident_id]
+    assert calls == [
+        (
+            "process_due_check_in_timer",
+            {
+                "p_now": now.isoformat(),
+                "p_unreachable_after_seconds": 60,
+            },
+        )
+    ]

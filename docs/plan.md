@@ -199,12 +199,12 @@ reported zero processed items.
 ### Milestone 9 — Check-in timer and unreachable alert (1 hour)
 
 - **Tasks**
-  - Persist a check-in deadline and last server heartbeat; confirm a check-in
+  - [x] Persist a check-in deadline and last server heartbeat; confirm a check-in
     with the real PIN and record timer events.
-  - Process expiries through the Supabase scheduled endpoint. Include the last
+  - [x] Process expiries through the Supabase scheduled endpoint. Include the last
     known location and its timestamp, and label the user unreachable only
     when the documented heartbeat threshold has elapsed.
-  - Explain during timer setup that a lost signal can cause a false alarm.
+  - [x] Explain during timer setup that a lost signal can cause a false alarm.
 - **Estimate:** 1 hour.
 - **Done when:** expiry is handled without an open phone or warm FastAPI
   process, and the alert accurately distinguishes reachable from
@@ -217,6 +217,16 @@ reported zero processed items.
 - **Design assumption:** no timer screenshot exists in `docs/design/`; put
   timer controls and the false-alarm warning in the existing settings panel,
   using its current panel and status-message styles.
+- **Current code status:** Timer deadlines and check-in events use an atomic
+  Supabase state update; the authenticated scheduler atomically creates one
+  alert on expiry. Location-free heartbeats run every 30 seconds while the
+  page is open, with a 60-second unreachable threshold. The local demo uses
+  process-local state. The updated SQL still needs to be applied to the
+  deployed Supabase project before the deployed timer flow can run.
+- **Validation:** Focused tests cover authenticated timer controls, repeated
+  start rejection, check-in recording, due-only expiry, duplicate expiry,
+  fresh/stale heartbeat classification, scheduled alert dispatch, and the
+  last-location timestamp.
 
 ### Milestone 10 — 60-second audio and tamper check (1.5 hours)
 

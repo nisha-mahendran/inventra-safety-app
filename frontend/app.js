@@ -8,6 +8,12 @@ const incidentStatus = document.querySelector("#incident-status");
 const riskAssessment = document.querySelector("#risk-assessment");
 const attemptList = document.querySelector("#attempt-list");
 const closeIncidentButton = document.querySelector("#close-incident");
+const timerDuration = document.querySelector("#timer-duration");
+const timerPin = document.querySelector("#timer-pin");
+const timerStatus = document.querySelector("#timer-status");
+const startTimerButton = document.querySelector("#start-timer");
+const confirmTimerButton = document.querySelector("#confirm-timer");
+const cancelTimerButton = document.querySelector("#cancel-timer");
 
 const codes = {
   sos: "2580",
@@ -20,6 +26,7 @@ let expression = "0";
 let freshResult = false;
 let demoToken;
 let currentIncidentId;
+let currentCheckInTimer;
 
 const attemptLabels = {
   sending: "Sending",
@@ -52,6 +59,11 @@ function renderDisplay(value = expression) {
 function setStatus(message, isError = false) {
   statusMessage.textContent = message;
   statusMessage.dataset.error = String(isError);
+}
+
+function setTimerStatus(message, isError = false) {
+  timerStatus.textContent = message;
+  timerStatus.dataset.error = String(isError);
 }
 
 function tokenize(source) {
@@ -287,6 +299,169 @@ async function refreshIncident(incidentId, token) {
   }
 }
 
+function renderCheckInTimer(timer) {
+  currentCheckInTimer = timer;
+  const active = timer.status === "active";
+  const due = active && new Date(timer.deadline).getTime() <= Date.now();
+  timerDuration.closest("label").hidden = active;
+  startTimerButton.hidden = active;
+  confirmTimerButton.hidden = !active || due;
+  cancelTimerButton.hidden = !active || due;
+  if (active) {
+    if (due) {
+      setTimerStatus("The deadline passed; the scheduled alert is being processed.");
+      return;
+    }
+    const deadline = new Date(timer.deadline);
+    setTimerStatus(`Check-in due by ${deadline.toLocaleString()}.`);
+    return;
+  }
+  if (timer.status === "expired") {
+    setTimerStatus("The check-in was missed; the alert is being processed.");
+    if (timer.incident_id) {
+      currentIncidentId = timer.incident_id;
+      if (demoToken) {
+        void refreshIncident(timer.incident_id, demoToken);
+      }
+    }
+    return;
+  }
+  setTimerStatus("No active check-in timer.");
+}
+
+async function refreshCheckInTimer() {
+  const token = await getDemoToken();
+  const response = await fetch("/api/check-in-timer", {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  renderCheckInTimer(await response.json());
+  if (
+    currentCheckInTimer.status === "active" &&
+    new Date(currentCheckInTimer.deadline).getTime() > Date.now()
+  ) {
+    await sendCheckInHeartbeat(token);
+  }
+}
+
+async function sendCheckInHeartbeat(token = demoToken) {
+  if (!token) {
+    return;
+  }
+  const response = await fetch("/api/check-in-timer/heartbeat", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (response.status === 409) {
+    await refreshCheckInTimer();
+    return;
+  }
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+}
+
+function timerPinIsValid() {
+  if (timerPin.value === codes.pin) {
+    return true;
+  }
+  setTimerStatus("Enter the real PIN to change the check-in timer.", true);
+  timerPin.focus();
+  return false;
+}
+
+async function startCheckInTimer() {
+  if (!timerPinIsValid()) {
+    return;
+  }
+  const duration = Number(timerDuration.value);
+  if (!Number.isInteger(duration) || duration < 1 || duration > 1440) {
+    setTimerStatus("Choose a check-in interval from 1 to 1440 minutes.", true);
+    return;
+  }
+  startTimerButton.disabled = true;
+  try {
+    const token = await getDemoToken();
+    const response = await fetch("/api/check-in-timer", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ duration_minutes: duration }),
+    });
+    if (!response.ok) {
+      throw new Error(await readError(response));
+    }
+    timerPin.value = "";
+    renderCheckInTimer(await response.json());
+    setStatus("Calculation complete.");
+  } catch (error) {
+    setTimerStatus(
+      error instanceof Error ? error.message : "The check-in timer could not be started.",
+      true,
+    );
+  } finally {
+    startTimerButton.disabled = false;
+  }
+}
+
+async function confirmCheckInTimer() {
+  if (!timerPinIsValid()) {
+    return;
+  }
+  confirmTimerButton.disabled = true;
+  try {
+    const token = await getDemoToken();
+    const response = await fetch("/api/check-in-timer/confirm", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) {
+      throw new Error(await readError(response));
+    }
+    timerPin.value = "";
+    renderCheckInTimer(await response.json());
+    setStatus("Calculation complete.");
+  } catch (error) {
+    setTimerStatus(
+      error instanceof Error ? error.message : "The check-in could not be confirmed.",
+      true,
+    );
+  } finally {
+    confirmTimerButton.disabled = false;
+  }
+}
+
+async function cancelCheckInTimer() {
+  if (!timerPinIsValid()) {
+    return;
+  }
+  cancelTimerButton.disabled = true;
+  try {
+    const token = await getDemoToken();
+    const response = await fetch("/api/check-in-timer/cancel", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) {
+      throw new Error(await readError(response));
+    }
+    timerPin.value = "";
+    await refreshCheckInTimer();
+    setStatus("Calculation complete.");
+  } catch (error) {
+    setTimerStatus(
+      error instanceof Error ? error.message : "The check-in timer could not be stopped.",
+      true,
+    );
+  } finally {
+    cancelTimerButton.disabled = false;
+  }
+}
+
 async function startIncident({ silent = false } = {}) {
   if (silent && currentIncidentId) {
     return;
@@ -458,6 +633,10 @@ document.querySelector("#close-settings").addEventListener("click", () => {
   settingsPanel.hidden = true;
 });
 
+startTimerButton.addEventListener("click", () => void startCheckInTimer());
+confirmTimerButton.addEventListener("click", () => void confirmCheckInTimer());
+cancelTimerButton.addEventListener("click", () => void cancelCheckInTimer());
+
 closeIncidentButton.addEventListener("click", async () => {
   if (!currentIncidentId) {
     return;
@@ -490,7 +669,24 @@ window.setInterval(() => {
   }
 }, 10000);
 
+window.setInterval(() => {
+  if (currentCheckInTimer?.status === "active") {
+    void sendCheckInHeartbeat().catch((error) => {
+      setTimerStatus(
+        error instanceof Error ? error.message : "The app signal could not be sent.",
+        true,
+      );
+    });
+  }
+}, 30000);
+
 document.addEventListener("keydown", (event) => {
+  if (
+    event.target instanceof Element &&
+    event.target.closest("input, textarea, select, [contenteditable='true']")
+  ) {
+    return;
+  }
   if (/^\d$/.test(event.key) || [".", "+", "-", "*", "/", "="].includes(event.key)) {
     event.preventDefault();
     pressKey(event.key);
@@ -505,3 +701,9 @@ document.addEventListener("keydown", (event) => {
 });
 
 renderDisplay();
+void refreshCheckInTimer().catch((error) => {
+  setTimerStatus(
+    error instanceof Error ? error.message : "The check-in timer could not be loaded.",
+    true,
+  );
+});

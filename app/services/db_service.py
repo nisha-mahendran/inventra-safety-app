@@ -11,6 +11,7 @@ from supabase import Client, create_client
 from app.config import get_settings
 from app.schemas import (
     AlertReceipt,
+    CheckInTimerRecord,
     ContactAttemptRecord,
     ContactRecord,
     IncidentEvent,
@@ -18,6 +19,7 @@ from app.schemas import (
     IncidentRequest,
     LocationSnapshot,
     RiskAssessment,
+    TimerEvent,
 )
 from app.services.access_service import token_hash
 
@@ -45,6 +47,15 @@ def _load_sample_data() -> tuple[dict[UUID, IncidentRecord], list[ContactRecord]
 _demo_incidents, _demo_contacts = _load_sample_data()
 _demo_incident_links: dict[str, tuple[UUID, UUID, datetime]] = {}
 _demo_contact_invites: dict[str, tuple[UUID, datetime]] = {}
+_demo_check_in_timer: dict[str, Any] = {
+    "status": "idle",
+    "deadline": None,
+    "last_heartbeat_at": None,
+    "duration_minutes": None,
+    "generation": None,
+    "incident_id": None,
+    "events": [],
+}
 _demo_state_lock = Lock()
 
 
@@ -90,11 +101,32 @@ def _events_for_incident(incident: IncidentRequest) -> list[IncidentEvent]:
     return events
 
 
-def create_queued_incident(incident: IncidentRequest) -> AlertReceipt:
+def create_queued_incident(
+    incident: IncidentRequest,
+    *,
+    cancel_window: timedelta = _CANCEL_WINDOW,
+    timer_reachability: Literal["reachable", "unreachable"] | None = None,
+    created_at: datetime | None = None,
+) -> AlertReceipt:
     incident_id = uuid4()
-    created_at = datetime.now(timezone.utc)
-    cancel_deadline = created_at + _CANCEL_WINDOW
+    created_at = created_at or datetime.now(timezone.utc)
+    cancel_deadline = created_at + cancel_window
     events = _events_for_incident(incident)
+    if timer_reachability is not None:
+        for index, event in enumerate(events):
+            if (
+                event.event_type == "timer"
+                and event.data.get("event") == "missed"
+            ):
+                events[index] = event.model_copy(
+                    update={
+                        "data": {
+                            **event.data,
+                            "reachability": timer_reachability,
+                        }
+                    }
+                )
+                break
     client = _client()
 
     if client is None:
@@ -142,6 +174,210 @@ def create_queued_incident(incident: IncidentRequest) -> AlertReceipt:
         status="queued",
         queued_at=created_at,
     )
+
+
+def _check_in_timer_record(data: dict[str, Any]) -> CheckInTimerRecord:
+    return CheckInTimerRecord(
+        status=data["status"],
+        deadline=data.get("deadline"),
+        last_heartbeat_at=data.get("last_heartbeat_at"),
+        duration_minutes=data.get("duration_minutes"),
+        incident_id=data.get("incident_id"),
+    )
+
+
+def get_check_in_timer() -> CheckInTimerRecord:
+    client = _client()
+    if client is None:
+        with _demo_state_lock:
+            return _check_in_timer_record(_demo_check_in_timer)
+
+    result = (
+        client.table("check_in_timers")
+        .select("status,deadline,last_heartbeat_at,duration_minutes,incident_id")
+        .eq("id", "1")
+        .limit(1)
+        .execute()
+    )
+    if not result.data:
+        raise RuntimeError("Check-in timer storage is not initialized")
+    return _check_in_timer_record(result.data[0])
+
+
+def start_check_in_timer(duration_minutes: int) -> CheckInTimerRecord | None:
+    now = datetime.now(timezone.utc)
+    client = _client()
+    if client is None:
+        with _demo_state_lock:
+            if _demo_check_in_timer["status"] == "active":
+                return None
+            _demo_check_in_timer.update(
+                {
+                    "status": "active",
+                    "deadline": now + timedelta(minutes=duration_minutes),
+                    "last_heartbeat_at": now,
+                    "duration_minutes": duration_minutes,
+                    "generation": uuid4(),
+                    "incident_id": None,
+                    "events": [
+                        TimerEvent(event="started", occurred_at=now).model_dump()
+                    ],
+                }
+            )
+            return _check_in_timer_record(_demo_check_in_timer)
+
+    result = client.rpc(
+        "start_check_in_timer",
+        {"p_duration_minutes": duration_minutes, "p_now": now.isoformat()},
+    ).execute()
+    if not result.data:
+        return None
+    return _check_in_timer_record(result.data[0])
+
+
+def confirm_check_in_timer() -> CheckInTimerRecord | None:
+    now = datetime.now(timezone.utc)
+    client = _client()
+    if client is None:
+        with _demo_state_lock:
+            if (
+                _demo_check_in_timer["status"] != "active"
+                or _demo_check_in_timer["deadline"] <= now
+            ):
+                return None
+            duration_minutes = _demo_check_in_timer["duration_minutes"]
+            _demo_check_in_timer["deadline"] = now + timedelta(
+                minutes=duration_minutes
+            )
+            _demo_check_in_timer["last_heartbeat_at"] = now
+            _demo_check_in_timer["events"].append(
+                TimerEvent(event="check_in", occurred_at=now).model_dump()
+            )
+            return _check_in_timer_record(_demo_check_in_timer)
+
+    result = client.rpc(
+        "confirm_check_in_timer", {"p_now": now.isoformat()}
+    ).execute()
+    if not result.data:
+        return None
+    return _check_in_timer_record(result.data[0])
+
+
+def cancel_check_in_timer() -> bool:
+    now = datetime.now(timezone.utc)
+    client = _client()
+    if client is None:
+        with _demo_state_lock:
+            if (
+                _demo_check_in_timer["status"] != "active"
+                or _demo_check_in_timer["deadline"] <= now
+            ):
+                return False
+            _demo_check_in_timer["status"] = "idle"
+            _demo_check_in_timer["deadline"] = None
+            _demo_check_in_timer["events"].append(
+                TimerEvent(event="cancelled", occurred_at=now).model_dump()
+            )
+            return True
+
+    result = client.rpc(
+        "cancel_check_in_timer", {"p_now": now.isoformat()}
+    ).execute()
+    return bool(result.data)
+
+
+def record_check_in_heartbeat() -> bool:
+    now = datetime.now(timezone.utc)
+    client = _client()
+    if client is None:
+        with _demo_state_lock:
+            if (
+                _demo_check_in_timer["status"] != "active"
+                or _demo_check_in_timer["deadline"] <= now
+            ):
+                return False
+            _demo_check_in_timer["last_heartbeat_at"] = now
+            return True
+
+    result = (
+        client.table("check_in_timers")
+        .update({"last_heartbeat_at": now.isoformat()})
+        .eq("id", "1")
+        .eq("status", "active")
+        .gt("deadline", now.isoformat())
+        .select("id")
+        .execute()
+    )
+    return bool(result.data)
+
+
+def expire_due_check_in_timer(
+    now: datetime, unreachable_after_seconds: int
+) -> list[UUID]:
+    client = _client()
+    if client is None:
+        with _demo_state_lock:
+            timer = _demo_check_in_timer
+            if (
+                timer["status"] != "active"
+                or timer["deadline"] > now
+            ):
+                return []
+            last_heartbeat = timer["last_heartbeat_at"]
+            reachability: Literal["reachable", "unreachable"] = (
+                "unreachable"
+                if last_heartbeat
+                <= now - timedelta(seconds=unreachable_after_seconds)
+                else "reachable"
+            )
+            timer_events = [
+                TimerEvent.model_validate(event)
+                for event in timer["events"]
+                if event["event"] in {"started", "check_in"}
+            ]
+            timer_events.extend(
+                [
+                    TimerEvent(event="missed", occurred_at=now),
+                    TimerEvent(event="expired", occurred_at=now),
+                ]
+            )
+            locations = [
+                (event.occurred_at, event.data)
+                for record in _demo_incidents.values()
+                for event in record.events
+                if event.event_type == "location"
+            ]
+            latest_location = max(locations, default=None, key=lambda item: item[0])
+            location = (
+                LocationSnapshot(
+                    latitude=float(latest_location[1]["latitude"]),
+                    longitude=float(latest_location[1]["longitude"]),
+                    captured_at=latest_location[0],
+                )
+                if latest_location is not None
+                else None
+            )
+            receipt = create_queued_incident(
+                IncidentRequest(
+                    timer_events=timer_events[-50:],
+                    location=location,
+                ),
+                cancel_window=timedelta(0),
+                timer_reachability=reachability,
+                created_at=now,
+            )
+            timer["status"] = "expired"
+            timer["incident_id"] = receipt.incident_id
+            return [receipt.incident_id]
+
+    result = client.rpc(
+        "process_due_check_in_timer",
+        {
+            "p_now": now.isoformat(),
+            "p_unreachable_after_seconds": unreachable_after_seconds,
+        },
+    ).execute()
+    return [UUID(str(row["incident_id"])) for row in result.data]
 
 
 def add_incident_location(

@@ -10,8 +10,20 @@ class StrictModel(BaseModel):
 
 
 class TimerEvent(StrictModel):
-    event: Literal["started", "check_in", "missed", "expired"]
+    event: Literal["started", "check_in", "missed", "expired", "cancelled"]
     occurred_at: datetime
+
+
+class CheckInTimerStart(StrictModel):
+    duration_minutes: int = Field(ge=1, le=1440)
+
+
+class CheckInTimerRecord(StrictModel):
+    status: Literal["idle", "active", "expired"]
+    deadline: datetime | None = None
+    last_heartbeat_at: datetime | None = None
+    duration_minutes: int | None = None
+    incident_id: UUID | None = None
 
 
 class LocationSnapshot(StrictModel):

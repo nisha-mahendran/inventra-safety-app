@@ -15,6 +15,12 @@ alter table public.incidents
     add column if not exists closed_by text;
 alter table public.incidents
     add column if not exists closed_at timestamptz;
+alter table public.incidents
+    add column if not exists check_in_timer_generation uuid;
+
+create unique index if not exists incidents_check_in_timer_generation_idx
+    on public.incidents (check_in_timer_generation)
+    where check_in_timer_generation is not null;
 
 update public.incidents
 set status = 'accepted'
@@ -34,6 +40,198 @@ create table if not exists public.events (
 
 create index if not exists events_incident_id_occurred_at_idx
     on public.events (incident_id, occurred_at);
+
+create table if not exists public.check_in_timers (
+    id smallint primary key check (id = 1),
+    status text not null check (status in ('idle', 'active', 'expired')),
+    deadline timestamptz,
+    last_heartbeat_at timestamptz,
+    duration_minutes smallint,
+    generation uuid,
+    timer_events jsonb not null default '[]'::jsonb,
+    incident_id uuid references public.incidents (id)
+);
+
+insert into public.check_in_timers (id, status)
+values (1, 'idle')
+on conflict (id) do nothing;
+
+alter table public.check_in_timers enable row level security;
+
+create or replace function public.start_check_in_timer(
+    p_duration_minutes integer,
+    p_now timestamptz
+)
+returns setof public.check_in_timers
+language sql
+security invoker
+set search_path = public
+as $$
+    update public.check_in_timers
+    set status = 'active',
+        deadline = p_now + make_interval(mins => p_duration_minutes),
+        last_heartbeat_at = p_now,
+        duration_minutes = p_duration_minutes,
+        generation = gen_random_uuid(),
+        timer_events = jsonb_build_array(
+            jsonb_build_object('event', 'started', 'occurred_at', p_now)
+        ),
+        incident_id = null
+    where id = 1
+      and status <> 'active'
+      and p_duration_minutes between 1 and 1440
+    returning *;
+$$;
+
+create or replace function public.confirm_check_in_timer(p_now timestamptz)
+returns setof public.check_in_timers
+language sql
+security invoker
+set search_path = public
+as $$
+    update public.check_in_timers
+    set deadline = p_now + make_interval(mins => duration_minutes),
+        last_heartbeat_at = p_now,
+        timer_events = timer_events || jsonb_build_array(
+            jsonb_build_object('event', 'check_in', 'occurred_at', p_now)
+        )
+    where id = 1
+      and status = 'active'
+      and deadline > p_now
+    returning *;
+$$;
+
+create or replace function public.cancel_check_in_timer(p_now timestamptz)
+returns setof public.check_in_timers
+language sql
+security invoker
+set search_path = public
+as $$
+    update public.check_in_timers
+    set status = 'idle',
+        deadline = null,
+        timer_events = timer_events || jsonb_build_array(
+            jsonb_build_object('event', 'cancelled', 'occurred_at', p_now)
+        )
+    where id = 1 and status = 'active'
+      and deadline > p_now
+    returning *;
+$$;
+
+create or replace function public.process_due_check_in_timer(
+    p_now timestamptz,
+    p_unreachable_after_seconds integer
+)
+returns table (incident_id uuid)
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+    timer_row public.check_in_timers%rowtype;
+    latest_location public.events%rowtype;
+    v_incident_id uuid := gen_random_uuid();
+    reachability text;
+    timer_event jsonb;
+begin
+    select *
+    into timer_row
+    from public.check_in_timers
+    where id = 1
+      and status = 'active'
+      and deadline <= p_now
+    for update skip locked;
+
+    if not found then
+        return;
+    end if;
+
+    if timer_row.last_heartbeat_at
+        <= p_now - make_interval(secs => p_unreachable_after_seconds)
+    then
+        reachability := 'unreachable';
+    else
+        reachability := 'reachable';
+    end if;
+
+    insert into public.incidents (
+        id, created_at, status, cancel_deadline, check_in_timer_generation
+    )
+    values (
+        v_incident_id, p_now, 'queued', p_now, timer_row.generation
+    );
+
+    for timer_event in
+        select value from jsonb_array_elements(timer_row.timer_events)
+    loop
+        insert into public.events (incident_id, event_type, occurred_at, data)
+        values (
+            v_incident_id,
+            'timer',
+            (timer_event->>'occurred_at')::timestamptz,
+            jsonb_build_object('event', timer_event->>'event')
+        );
+    end loop;
+
+    insert into public.events (incident_id, event_type, occurred_at, data)
+    values
+        (
+            v_incident_id,
+            'timer',
+            p_now,
+            jsonb_build_object('event', 'missed', 'reachability', reachability)
+        ),
+        (
+            v_incident_id,
+            'timer',
+            p_now,
+            jsonb_build_object('event', 'expired')
+        );
+
+    select *
+    into latest_location
+    from public.events
+    where event_type = 'location'
+    order by occurred_at desc
+    limit 1;
+
+    if found then
+        insert into public.events (
+            incident_id, event_type, occurred_at, data
+        )
+        values (
+            v_incident_id,
+            'location',
+            latest_location.occurred_at,
+            latest_location.data
+        );
+    end if;
+
+    update public.check_in_timers
+    set status = 'expired', incident_id = v_incident_id
+    where id = 1;
+
+    return query select v_incident_id;
+end;
+$$;
+
+grant select, insert, update on public.check_in_timers to service_role;
+revoke all on function public.start_check_in_timer(integer, timestamptz)
+    from public, anon, authenticated;
+revoke all on function public.confirm_check_in_timer(timestamptz)
+    from public, anon, authenticated;
+revoke all on function public.cancel_check_in_timer(timestamptz)
+    from public, anon, authenticated;
+revoke all on function public.process_due_check_in_timer(timestamptz, integer)
+    from public, anon, authenticated;
+grant execute on function public.start_check_in_timer(integer, timestamptz)
+    to service_role;
+grant execute on function public.confirm_check_in_timer(timestamptz)
+    to service_role;
+grant execute on function public.cancel_check_in_timer(timestamptz)
+    to service_role;
+grant execute on function public.process_due_check_in_timer(timestamptz, integer)
+    to service_role;
 
 create table if not exists public.contacts (
     id uuid primary key default gen_random_uuid(),

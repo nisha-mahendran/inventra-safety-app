@@ -8,6 +8,8 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import get_settings
 from app.schemas import (
+    CheckInTimerRecord,
+    CheckInTimerStart,
     ContactLink,
     ContactRecord,
     DemoSession,
@@ -157,6 +159,60 @@ def save_incident_location(
             raise HTTPException(status_code=404, detail="Incident not found")
         raise HTTPException(status_code=409, detail="Incident is no longer active")
     return {"status": "saved"}
+
+
+@app.get("/api/check-in-timer", response_model=CheckInTimerRecord)
+def read_check_in_timer(
+    authorization: str | None = Header(default=None),
+) -> CheckInTimerRecord:
+    _require_demo_user(authorization)
+    return db_service.get_check_in_timer()
+
+
+@app.post("/api/check-in-timer", response_model=CheckInTimerRecord)
+def start_check_in_timer(
+    request: CheckInTimerStart,
+    authorization: str | None = Header(default=None),
+) -> CheckInTimerRecord:
+    _require_demo_user(authorization)
+    timer = db_service.start_check_in_timer(request.duration_minutes)
+    if timer is None:
+        raise HTTPException(status_code=409, detail="A check-in timer is already active")
+    return timer
+
+
+@app.post("/api/check-in-timer/confirm", response_model=CheckInTimerRecord)
+def confirm_check_in_timer(
+    authorization: str | None = Header(default=None),
+) -> CheckInTimerRecord:
+    _require_demo_user(authorization)
+    timer = db_service.confirm_check_in_timer()
+    if timer is None:
+        raise HTTPException(
+            status_code=409,
+            detail="The check-in timer has expired or is no longer active",
+        )
+    return timer
+
+
+@app.post("/api/check-in-timer/cancel")
+def stop_check_in_timer(
+    authorization: str | None = Header(default=None),
+) -> dict[str, str]:
+    _require_demo_user(authorization)
+    if not db_service.cancel_check_in_timer():
+        raise HTTPException(status_code=409, detail="No active check-in timer")
+    return {"status": "cancelled"}
+
+
+@app.post("/api/check-in-timer/heartbeat")
+def check_in_heartbeat(
+    authorization: str | None = Header(default=None),
+) -> dict[str, str]:
+    _require_demo_user(authorization)
+    if not db_service.record_check_in_heartbeat():
+        raise HTTPException(status_code=409, detail="No active check-in timer")
+    return {"status": "recorded"}
 
 
 @app.get("/api/contact/incidents/{incident_id}", response_model=IncidentRecord)

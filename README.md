@@ -71,6 +71,8 @@ HTTP 503 if either is missing.
 The SOS request stores a five-second cancellation deadline. A scheduled
 processor claims due incidents in Supabase before contacting Telegram, so
 repeated or concurrent scheduler calls cannot send the same incident twice.
+The same authenticated scheduler checks persisted check-in timers and creates
+their alert and timer events atomically when due.
 For deployed safety flows, configure `SUPABASE_URL`,
 `SUPABASE_SERVICE_ROLE_KEY`, `ACCESS_TOKEN_SECRET`, `SCHEDULER_SECRET`, and
 `APP_BASE_URL` in Vercel. Apply the SQL schema above and enable `pg_cron` and
@@ -116,6 +118,26 @@ Supabase documents sub-minute schedules from one to 59 seconds on supported
 Postgres versions (15.1.1.61 or later). The one-second poll interval is not a
 zero-delay delivery guarantee: measure the actual Cron and HTTP timing in the
 deployed project before relying on it.
+
+### Check-in timer
+
+Open Settings with the real PIN (`1234 =` in this demo), choose a duration
+from 1 to 1440 minutes, enter the PIN in the timer controls, and start the
+timer. Confirm each check-in with the PIN before the displayed deadline; a
+confirmation resets the timer to the selected duration. The timer deadline
+and check-in events are stored in Supabase, so expiry does not depend on the
+phone or a warm Vercel function. The existing Supabase Cron job processes
+expiry and starts contact alert delivery.
+
+While the page is open, it sends a location-free heartbeat every 30 seconds.
+At expiry, a heartbeat at least 60 seconds old is labeled **unreachable**;
+otherwise the alert says the app was recently reachable. A lost signal can
+therefore cause a false alarm. The alert includes the most recent location
+previously shared during an active incident, if any, with its capture time;
+the check-in timer itself does not collect or send location. If no location
+has previously been shared, the alert says no location is available. On a
+credential-free local demo, timer state is process-local and the scheduled
+processor is not automatic.
 
 To enable Gemini, provide a server-side API key. The risk-assessment input
 allows only timer events, location, and button presses. **A location snapshot
@@ -194,6 +216,10 @@ documentation](https://vercel.com/docs/functions/runtimes/python).
 5. For a credential-free demo, the app still serves the calculator, sample
    contacts, and fallback risk advice. Without Telegram, no contact is
    notified; use the automated tests to verify the mocked delivery flow.
+6. Open Settings with `1234 =`, enter a duration and PIN, then start a
+   check-in timer. Confirm it before its deadline, or leave it to expire and
+   verify the scheduled contact alert, reachability label, and last-location
+   timestamp in the automated tests.
 
 For a live smoke check, run
 `curl.exe -sS https://inventra-safety-app.vercel.app/health`; the expected
@@ -205,7 +231,10 @@ response is `{"status":"healthy"}`.
   flows, not a complete account system.
 - Multi-contact escalation is limited to enabled, Telegram-linked contacts
   and three rounds. A Telegram API acceptance is not a read receipt. Check-in
-  timers and repeated location updates are not implemented.
+  timers run on the server, but page heartbeats stop when the browser is
+  closed, suspended, or offline; a stale signal can cause a false
+  unreachable label. The demo PIN is checked in the frontend and is not
+  secure authorization.
 - SOS delivery depends on Supabase Cron and can arrive after the five-second
   cutoff because scheduler and HTTP timing vary. The local in-memory fallback
   does not run a scheduler and is not durable.
