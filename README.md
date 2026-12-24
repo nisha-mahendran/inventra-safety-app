@@ -148,7 +148,7 @@ Then generate the invite URL with the demo API (set `$base` to the deployed
 URL when preparing a deployed demo):
 
 ```powershell
-$base = "http://127.0.0.1:8000"
+$base = "https://inventra-safety-app.vercel.app"
 $session = Invoke-RestMethod -Method Post -Uri "$base/api/demo/session"
 $headers = @{ Authorization = "Bearer $($session.access_token)" }
 $contacts = Invoke-RestMethod -Method Get -Uri "$base/api/contacts" -Headers $headers
