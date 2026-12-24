@@ -1,0 +1,22 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Vercel
+.vercel/
+
+# Editor and OS
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
