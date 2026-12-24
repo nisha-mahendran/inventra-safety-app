@@ -128,8 +128,24 @@ For Telegram delivery, configure all three Telegram variables, set
 `APP_BASE_URL` to the deployed app URL, configure the bot webhook at
 `<APP_BASE_URL>/api/telegram/webhook` with the same webhook secret, and link
 the first-priority contact to the bot before testing an alert. The contact
-must open its invite link and press Start. Generate the invite URL with the
-demo API (set `$base` to the deployed URL when preparing a deployed demo):
+must open a fresh invite link and press Start. Set the webhook using the
+configured bot token and webhook secret (PowerShell prompts keep them out of
+the command history):
+
+```powershell
+$base = "https://inventra-safety-app.vercel.app"
+$botToken = Read-Host "TELEGRAM_BOT_TOKEN"
+$webhookSecret = Read-Host "TELEGRAM_WEBHOOK_SECRET"
+$body = @{
+    url = "$base/api/telegram/webhook"
+    secret_token = $webhookSecret
+} | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$botToken/setWebhook" `
+    -ContentType "application/json" -Body $body
+```
+
+Then generate the invite URL with the demo API (set `$base` to the deployed
+URL when preparing a deployed demo):
 
 ```powershell
 $base = "http://127.0.0.1:8000"
