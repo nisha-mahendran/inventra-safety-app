@@ -176,6 +176,15 @@ h1 {
   font-size: 0.85rem;
 }
 
+.shake-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.75rem 0;
+  color: #4b5057;
+  font-size: 0.8rem;
+}
+
 .panel-message,
 .contact-list {
   margin: 0;
@@ -226,6 +235,13 @@ h1 {
 .timer-field input:focus-visible {
   outline: 3px solid #174ea6;
   outline-offset: 2px;
+}
+
+.timer-field input[type="range"] {
+  min-height: 1.25rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 
 .timer-actions {

@@ -322,17 +322,17 @@ reported zero processed items.
 ### Milestone 13 — Shake trigger (optional, 30 minutes)
 
 - **Tasks**
-  - Add a foreground-only shake trigger with a configurable sensitivity
+  - [x] Add a foreground-only shake trigger with a configurable sensitivity
     threshold and an unobtrusive enable/disable setting.
-  - Request motion permission only when needed; route a trigger through the
-    same persisted SOS flow.
+  - [x] Request motion permission only when needed; route a trigger through
+    the same persisted SOS flow.
 - **Estimate:** 30 minutes.
 - **Done when:** supported phones can trigger the existing SOS path without
   duplicate incidents, while unsupported browsers fail clearly and the
   calculator remains usable.
-- **Tests:** unit-test threshold/debounce and duplicate suppression; manually
-  verify permission, normal calculator motion, and SOS behavior on the demo
-  phone.
+- **Tests:** [x] Unit-test threshold, debounce, and duplicate suppression
+  (`node --test tests/test_shake.js`); [ ] manually verify permission,
+  normal calculator motion, and SOS behavior on the demo phone.
 - **Manual setup:** use the HTTPS deployment and grant motion permission if
   the browser requires it; no SQL or new environment variables.
 - **Design assumption:** no shake screenshot exists in `docs/design/`; use an

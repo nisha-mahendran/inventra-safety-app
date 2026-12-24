@@ -19,6 +19,10 @@ const stopRecordingButton = document.querySelector("#stop-recording");
 const retryEvidenceButton = document.querySelector("#retry-evidence");
 const verifyEvidenceButton = document.querySelector("#verify-evidence");
 const evidenceStatus = document.querySelector("#evidence-status");
+const shakeEnabledInput = document.querySelector("#shake-enabled");
+const shakeSensitivityInput = document.querySelector("#shake-sensitivity");
+const shakeSensitivityValue = document.querySelector("#shake-sensitivity-value");
+const shakeStatus = document.querySelector("#shake-status");
 
 const codes = {
   sos: "2580",
@@ -31,6 +35,7 @@ let expression = "0";
 let freshResult = false;
 let demoToken;
 let currentIncidentId;
+let currentIncidentEnded = false;
 let currentCheckInTimer;
 let evidenceRecorder;
 let evidenceStopTimeout;
@@ -38,6 +43,11 @@ let evidenceStream;
 let evidenceChunks = [];
 let pendingEvidence;
 let savedEvidenceIncidentId;
+let shakeEnabled = false;
+let shakeDetector;
+let shakeConfigurationVersion = 0;
+let shakeIncidentPending = false;
+let incidentRequestPending = false;
 
 const attemptLabels = {
   sending: "Sending",
@@ -287,6 +297,9 @@ async function refreshIncident(incidentId, token) {
   }
 
   const record = await response.json();
+  if (incidentId === currentIncidentId) {
+    currentIncidentEnded = ["closed", "cancelled"].includes(record.status);
+  }
   incidentStatus.textContent = incidentStatusText(record);
   startRecordingButton.disabled = ["closed", "cancelled"].includes(record.status);
   closeIncidentButton.hidden = ["closed", "cancelled"].includes(record.status);
@@ -526,6 +539,7 @@ function renderCheckInTimer(timer) {
     setTimerStatus("The check-in was missed; the alert is being processed.");
     if (timer.incident_id) {
       currentIncidentId = timer.incident_id;
+      currentIncidentEnded = false;
       if (demoToken) {
         void refreshIncident(timer.incident_id, demoToken);
       }
@@ -669,9 +683,10 @@ async function cancelCheckInTimer() {
 }
 
 async function startIncident({ silent = false } = {}) {
-  if (silent && currentIncidentId) {
+  if (incidentRequestPending || (silent && currentIncidentId)) {
     return;
   }
+  incidentRequestPending = true;
   if (!silent) {
     setStatus("Please wait...", false);
   }
@@ -693,6 +708,7 @@ async function startIncident({ silent = false } = {}) {
     }
     const body = await response.json();
     currentIncidentId = body.alert.incident_id;
+    currentIncidentEnded = false;
     startRecordingButton.disabled = false;
     setEvidenceStatus("Recording is available for this incident.");
     if (!silent) {
@@ -710,6 +726,8 @@ async function startIncident({ silent = false } = {}) {
     } else {
       setStatus(error instanceof Error ? error.message : "The alert could not be queued.", true);
     }
+  } finally {
+    incidentRequestPending = false;
   }
 }
 
@@ -730,6 +748,7 @@ async function cancelIncident() {
       throw new Error(await readError(response));
     }
     currentIncidentId = undefined;
+    currentIncidentEnded = false;
     startRecordingButton.disabled = true;
     setEvidenceStatus("Start an incident to record evidence.");
     incidentStatus.textContent = "Alert cancelled. No contact was notified.";
@@ -776,6 +795,108 @@ function openSettings() {
   void loadContacts();
   if (currentIncidentId && demoToken) {
     void refreshIncident(currentIncidentId, demoToken);
+  }
+}
+
+function setShakeStatus(message, isError = false) {
+  shakeStatus.textContent = message;
+  shakeStatus.dataset.error = String(isError);
+}
+
+function createShakeDetector() {
+  return window.ShakeTrigger.createShakeDetector({
+    threshold: Number(shakeSensitivityInput.value),
+    canTrigger: () =>
+      (!currentIncidentId || currentIncidentEnded) &&
+      !shakeIncidentPending &&
+      !incidentRequestPending,
+    now: () => window.performance.now(),
+    onShake: () => void triggerShakeIncident(),
+  });
+}
+
+async function triggerShakeIncident() {
+  if (
+    (currentIncidentId && !currentIncidentEnded) ||
+    shakeIncidentPending ||
+    incidentRequestPending
+  ) {
+    return;
+  }
+  shakeIncidentPending = true;
+  try {
+    await startIncident();
+  } finally {
+    shakeIncidentPending = false;
+  }
+}
+
+function handleDeviceMotion(event) {
+  if (
+    shakeEnabled &&
+    document.visibilityState !== "hidden" &&
+    shakeDetector
+  ) {
+    shakeDetector.sample(event);
+  }
+}
+
+async function configureShakeTrigger() {
+  const version = ++shakeConfigurationVersion;
+  if (!shakeEnabledInput.checked) {
+    shakeEnabled = false;
+    window.removeEventListener("devicemotion", handleDeviceMotion);
+    shakeDetector?.reset();
+    shakeDetector = undefined;
+    setShakeStatus("Shake trigger is off.");
+    return;
+  }
+
+  const motionEvent = window.DeviceMotionEvent;
+  if (!motionEvent || typeof window.addEventListener !== "function") {
+    shakeEnabledInput.checked = false;
+    shakeEnabled = false;
+    window.removeEventListener("devicemotion", handleDeviceMotion);
+    shakeDetector = undefined;
+    setShakeStatus("Shake trigger is unavailable in this browser.", true);
+    return;
+  }
+
+  try {
+    if (typeof motionEvent.requestPermission === "function") {
+      const permission = await motionEvent.requestPermission();
+      if (permission !== "granted") {
+        throw new Error("Motion permission was not granted.");
+      }
+    }
+    if (version !== shakeConfigurationVersion) {
+      return;
+    }
+    shakeEnabled = true;
+    shakeDetector = createShakeDetector();
+    window.addEventListener("devicemotion", handleDeviceMotion, { passive: true });
+    setShakeStatus("Shake trigger is on while this page is visible.");
+  } catch (error) {
+    if (version !== shakeConfigurationVersion) {
+      return;
+    }
+    shakeEnabledInput.checked = false;
+    shakeEnabled = false;
+    window.removeEventListener("devicemotion", handleDeviceMotion);
+    shakeDetector = undefined;
+    setShakeStatus(
+      error instanceof Error
+        ? `Shake trigger could not be enabled: ${error.message}`
+        : "Shake trigger could not be enabled.",
+      true,
+    );
+  }
+}
+
+function updateShakeSensitivity() {
+  shakeSensitivityValue.textContent = `${shakeSensitivityInput.value} m/s²`;
+  if (shakeEnabled) {
+    shakeDetector = createShakeDetector();
   }
 }
 
@@ -842,6 +963,10 @@ document.querySelector(".keypad").addEventListener("click", (event) => {
 document.querySelector("#close-settings").addEventListener("click", () => {
   settingsPanel.hidden = true;
 });
+
+shakeEnabledInput.addEventListener("change", () => void configureShakeTrigger());
+shakeSensitivityInput.addEventListener("input", updateShakeSensitivity);
+document.addEventListener("visibilitychange", () => shakeDetector?.reset());
 
 startTimerButton.addEventListener("click", () => void startCheckInTimer());
 confirmTimerButton.addEventListener("click", () => void confirmCheckInTimer());
@@ -915,6 +1040,7 @@ document.addEventListener("keydown", (event) => {
 });
 
 renderDisplay();
+updateShakeSensitivity();
 void refreshCheckInTimer().catch((error) => {
   setTimerStatus(
     error instanceof Error ? error.message : "The check-in timer could not be loaded.",
