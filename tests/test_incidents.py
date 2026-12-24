@@ -1,5 +1,7 @@
-import json
 import asyncio
+import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -120,21 +122,23 @@ def test_missing_gemini_key_returns_fixed_instructions(
 def test_incident_is_queued_before_risk_assessment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    create_incident = db_service.create_queued_incident
-    created_incident_ids = []
-    observed: dict[str, bool] = {}
-
-    def track_incident_creation(incident: IncidentRequest):
-        receipt = create_incident(incident)
-        created_incident_ids.append(receipt.incident_id)
-        return receipt
+    monkeypatch.setattr(
+        db_service,
+        "get_settings",
+        lambda: Settings(supabase_url=None, supabase_service_role_key=None),
+    )
+    monkeypatch.setattr(db_service, "_demo_incidents", {})
+    monkeypatch.setattr(db_service, "get_contacts", lambda: [])
+    incident_id: UUID | None = None
+    observed = False
 
     def fake_assess_risk(
         incident: IncidentRequest,
     ) -> tuple[RiskAssessment, str]:
-        observed["queued_first"] = len(created_incident_ids) == 1 and (
-            db_service.get_incident(created_incident_ids[0]) is not None
-        )
+        nonlocal observed
+        assert incident_id is not None
+        stored = db_service.get_incident(incident_id)
+        observed = stored is not None and stored.status == "failed"
         return (
             RiskAssessment(
                 risk_level="low",
@@ -144,19 +148,7 @@ def test_incident_is_queued_before_risk_assessment(
             "fallback",
         )
 
-    async def fake_complete_queued_incident(
-        incident_id: UUID, incident: IncidentRequest
-    ) -> None:
-        observed["queued_first"] = (
-            len(created_incident_ids) == 1
-            and db_service.get_incident(incident_id) is not None
-        )
-        assessment, _ = fake_assess_risk(incident)
-        db_service.save_risk_assessment(incident_id, assessment, "fallback")
-
-    monkeypatch.setattr(db_service, "create_queued_incident", track_incident_creation)
     monkeypatch.setattr(logic, "assess_risk", fake_assess_risk)
-    monkeypatch.setattr(main, "complete_queued_incident", fake_complete_queued_incident)
     client = TestClient(main.app)
     token = client.post("/api/demo/session").json()["access_token"]
 
@@ -166,11 +158,19 @@ def test_incident_is_queued_before_risk_assessment(
         headers={"Authorization": f"Bearer {token}"},
     )
 
+    incident_id = UUID(response.json()["alert"]["incident_id"])
     assert response.status_code == 200
     assert response.json()["alert"]["status"] == "queued"
     assert response.json()["risk_assessment_source"] == "pending"
-    assert observed["queued_first"]
-    assert db_service.get_incident(created_incident_ids[0]).risk_assessment is not None
+    assert db_service.get_incident(incident_id).risk_assessment is None
+    record = db_service.get_incident(incident_id)
+    db_service._demo_incidents[incident_id] = record.model_copy(
+        update={"cancel_deadline": record.created_at}
+    )
+    asyncio.run(logic.process_due_incidents())
+
+    assert observed
+    assert db_service.get_incident(incident_id).risk_assessment is not None
 
 
 def test_demo_incident_can_be_created_and_retrieved(
@@ -233,16 +233,6 @@ def test_location_can_be_added_to_an_active_incident_only(
         "latitude": location.latitude,
         "longitude": location.longitude,
     }
-    incident_for_assessment = logic._include_latest_location(
-        receipt.incident_id,
-        IncidentRequest(
-            button_presses=[
-                {"button": "sos", "occurred_at": "2026-12-23T10:00:00Z"}
-            ]
-        ),
-    )
-    assert incident_for_assessment.location == location
-
     db_service._demo_incidents[receipt.incident_id] = record.model_copy(
         update={"status": "cancelled"}
     )
@@ -494,6 +484,7 @@ def test_background_dispatch_sends_location_and_contact_link(
         "get_settings",
         lambda: Settings(supabase_url=None, supabase_service_role_key=None),
     )
+    monkeypatch.setattr(db_service, "_demo_incidents", {})
     monkeypatch.setattr(
         logic,
         "get_settings",
@@ -559,7 +550,7 @@ def test_background_dispatch_sends_location_and_contact_link(
 
     monkeypatch.setattr(logic, "assess_risk", fake_assess_risk)
 
-    asyncio.run(logic.complete_queued_incident(receipt.incident_id, incident))
+    asyncio.run(logic.process_due_incidents())
 
     assert sent["bot_token"] == "test-token"
     assert sent["chat_id"] == "12345"
@@ -601,6 +592,7 @@ def test_cancelled_incident_never_calls_telegram_sender(
         "get_settings",
         lambda: Settings(supabase_url=None, supabase_service_role_key=None),
     )
+    monkeypatch.setattr(db_service, "_demo_incidents", {})
     receipt = db_service.create_queued_incident(_sample_incident())
     record = db_service.get_incident(receipt.incident_id)
     db_service._demo_incidents[receipt.incident_id] = record.model_copy(
@@ -611,9 +603,210 @@ def test_cancelled_incident_never_calls_telegram_sender(
         pytest.fail("A cancelled incident must not notify a contact")
 
     monkeypatch.setattr(logic, "send_alert", unexpected_send)
-    asyncio.run(logic.complete_queued_incident(receipt.incident_id, _sample_incident()))
+    asyncio.run(logic.process_due_incidents())
 
     assert db_service.get_incident(receipt.incident_id).status == "cancelled"
+
+
+def test_due_alert_is_sent_once_from_persisted_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        db_service,
+        "get_settings",
+        lambda: Settings(supabase_url=None, supabase_service_role_key=None),
+    )
+    monkeypatch.setattr(db_service, "_demo_incidents", {})
+    monkeypatch.setattr(db_service, "_demo_incident_links", {})
+    contact = ContactRecord(
+        id=UUID("c8052490-d3db-4b44-85ce-a15050d80c24"),
+        display_name="Maya Patel",
+        relationship="Sister",
+        priority=1,
+        telegram_chat_id="12345",
+    )
+    monkeypatch.setattr(db_service, "get_first_enabled_contact", lambda: contact)
+    monkeypatch.setattr(
+        logic,
+        "get_settings",
+        lambda: Settings(telegram_bot_token="test-token"),
+    )
+    receipt = db_service.create_queued_incident(_sample_incident())
+    record = db_service.get_incident(receipt.incident_id)
+    db_service._demo_incidents[receipt.incident_id] = record.model_copy(
+        update={"cancel_deadline": record.created_at}
+    )
+    sent: list[str] = []
+
+    async def fake_send_alert(
+        bot_token: str, chat_id: str, message: str, incident_id: str
+    ) -> None:
+        sent.append(incident_id)
+
+    monkeypatch.setattr(logic, "send_alert", fake_send_alert)
+    monkeypatch.setattr(
+        logic,
+        "assess_risk",
+        lambda _: (
+            RiskAssessment(
+                risk_level="high",
+                reasons=["An SOS press was recorded."],
+                next_action="Contact the user.",
+            ),
+            "fallback",
+        ),
+    )
+    future_receipt = db_service.create_queued_incident(_sample_incident())
+    cancelled_receipt = db_service.create_queued_incident(_sample_incident())
+    cancelled_record = db_service.get_incident(cancelled_receipt.incident_id)
+    db_service._demo_incidents[cancelled_receipt.incident_id] = (
+        cancelled_record.model_copy(
+            update={
+                "cancel_deadline": cancelled_record.created_at,
+                "status": "cancelled",
+            }
+        )
+    )
+
+    assert asyncio.run(logic.process_due_incidents()) == 1
+    assert asyncio.run(logic.process_due_incidents()) == 0
+    assert sent == [str(receipt.incident_id)]
+    assert db_service.get_incident(receipt.incident_id).status == "delivered"
+    assert db_service.get_incident(future_receipt.incident_id).status == "queued"
+    assert db_service.get_incident(cancelled_receipt.incident_id).status == "cancelled"
+
+
+def test_supabase_claim_is_atomic_across_fresh_clients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    incident_id = UUID("574906f2-bca3-465f-ad0a-c74cf60d48cb")
+    row = {
+        "id": str(incident_id),
+        "status": "queued",
+        "cancel_deadline": "2026-12-23T10:00:00+00:00",
+    }
+    lock = Lock()
+    clients_created = 0
+
+    class Query:
+        def __init__(self) -> None:
+            self.payload: dict[str, str] = {}
+            self.filters: dict[str, str] = {}
+
+        def update(self, payload: dict[str, str]) -> "Query":
+            self.payload = payload
+            return self
+
+        def eq(self, column: str, value: str) -> "Query":
+            self.filters[column] = value
+            return self
+
+        def lte(self, column: str, value: str) -> "Query":
+            self.filters[f"{column}__lte"] = value
+            return self
+
+        def select(self, _: str) -> "Query":
+            return self
+
+        def execute(self) -> SimpleNamespace:
+            with lock:
+                deadline = self.filters["cancel_deadline__lte"]
+                if (
+                    row["id"] == self.filters["id"]
+                    and row["status"] == self.filters["status"]
+                    and row["cancel_deadline"] <= deadline
+                ):
+                    row.update(self.payload)
+                    return SimpleNamespace(data=[row.copy()])
+                return SimpleNamespace(data=[])
+
+    class FakeClient:
+        def table(self, _: str) -> Query:
+            return Query()
+
+    def create_client(*_: str) -> FakeClient:
+        nonlocal clients_created
+        clients_created += 1
+        return FakeClient()
+
+    monkeypatch.setattr(
+        db_service,
+        "get_settings",
+        lambda: Settings(
+            supabase_url="https://example.supabase.co",
+            supabase_service_role_key="test-key",
+        ),
+    )
+    monkeypatch.setattr(db_service, "create_client", create_client)
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        claims = list(
+            executor.map(
+                lambda _: db_service.claim_alert_dispatch(incident_id), range(8)
+            )
+        )
+
+    assert sum(claims) == 1
+    assert clients_created == 8
+    assert row["status"] == "sending"
+
+
+def test_scheduler_endpoint_authenticates_and_requires_persistence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = TestClient(main.app)
+    settings = Settings(scheduler_secret="scheduler-secret")
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+
+    assert client.post("/api/scheduler/process").status_code == 403
+    assert client.post(
+        "/api/scheduler/process",
+        headers={"X-Scheduler-Secret": "wrong-secret"},
+    ).status_code == 403
+    assert client.post(
+        "/api/scheduler/process",
+        headers={"X-Scheduler-Secret": "scheduler-secret"},
+    ).status_code == 503
+
+    monkeypatch.setattr(
+        main,
+        "get_settings",
+        lambda: Settings(
+            scheduler_secret="scheduler-secret",
+            supabase_url="https://example.supabase.co",
+            supabase_service_role_key="test-key",
+            access_token_secret="stable-test-secret",
+            vercel=True,
+        ),
+    )
+
+    async def fake_process_due_incidents() -> int:
+        return 2
+
+    monkeypatch.setattr(main, "process_due_incidents", fake_process_due_incidents)
+    processed = client.post(
+        "/api/scheduler/process",
+        headers={"X-Scheduler-Secret": "scheduler-secret"},
+    )
+    assert processed.status_code == 200
+    assert processed.json() == {"processed": 2}
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        Settings(vercel=True),
+        Settings(vercel=True, access_token_secret="stable-test-secret"),
+    ],
+)
+def test_deployed_demo_sessions_require_durable_configuration(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+
+    response = TestClient(main.app).post("/api/demo/session")
+
+    assert response.status_code == 503
 
 
 def test_unlinked_first_contact_does_not_skip_to_later_contact(
@@ -624,6 +817,7 @@ def test_unlinked_first_contact_does_not_skip_to_later_contact(
         "get_settings",
         lambda: Settings(supabase_url=None, supabase_service_role_key=None),
     )
+    monkeypatch.setattr(db_service, "_demo_incidents", {})
     contacts = [
         ContactRecord(
             id=UUID("c8052490-d3db-4b44-85ce-a15050d80c24"),
@@ -663,7 +857,7 @@ def test_unlinked_first_contact_does_not_skip_to_later_contact(
             "fallback",
         ),
     )
-    asyncio.run(logic.complete_queued_incident(receipt.incident_id, _sample_incident()))
+    asyncio.run(logic.process_due_incidents())
 
     assert db_service.get_incident(receipt.incident_id).status == "failed"
 

@@ -11,9 +11,11 @@ class Settings(BaseSettings):
     supabase_service_role_key: str | None = None
     app_base_url: str = "http://127.0.0.1:8000"
     access_token_secret: str | None = None
+    scheduler_secret: str | None = None
     telegram_bot_token: str | None = None
     telegram_bot_username: str | None = None
     telegram_webhook_secret: str | None = None
+    vercel: bool = False
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
@@ -24,6 +26,7 @@ class Settings(BaseSettings):
         "telegram_bot_username",
         "telegram_webhook_secret",
         "access_token_secret",
+        "scheduler_secret",
         mode="before",
     )
     @classmethod

@@ -12,6 +12,10 @@ alter table public.incidents
 alter table public.incidents
     add column if not exists risk_assessment_source text;
 
+create index if not exists incidents_queued_cancel_deadline_idx
+    on public.incidents (cancel_deadline)
+    where status = 'queued' and cancel_deadline is not null;
+
 create table if not exists public.events (
     id uuid primary key default gen_random_uuid(),
     incident_id uuid not null references public.incidents (id) on delete cascade,

@@ -1,11 +1,15 @@
-import asyncio
 import logging
 from datetime import datetime, timezone
 from urllib.parse import quote
 from uuid import UUID
 
 from app.config import get_settings
-from app.schemas import IncidentRequest, IncidentResponse, LocationSnapshot
+from app.schemas import (
+    IncidentRecord,
+    IncidentRequest,
+    IncidentResponse,
+    LocationSnapshot,
+)
 from app.services import db_service
 from app.services.gemini_service import assess_risk
 from app.services.telegram_service import TelegramDeliveryError, send_alert
@@ -19,20 +23,21 @@ def queue_incident(incident: IncidentRequest) -> IncidentResponse:
     return IncidentResponse(alert=alert, risk_assessment_source="pending")
 
 
-async def complete_queued_incident(
-    incident_id: UUID, incident: IncidentRequest
-) -> None:
+async def process_due_incidents() -> int:
+    processed = 0
+    for incident_id in db_service.get_due_incident_ids(datetime.now(timezone.utc)):
+        if not db_service.claim_alert_dispatch(incident_id):
+            continue
+        await _dispatch_claimed_incident(incident_id)
+        processed += 1
+    return processed
+
+
+async def _dispatch_claimed_incident(incident_id: UUID) -> None:
     record = db_service.get_incident(incident_id)
-    if record is None or record.cancel_deadline is None:
-        raise RuntimeError("Queued incident is missing its cancellation deadline")
-
-    delay = (record.cancel_deadline - datetime.now(timezone.utc)).total_seconds()
-    if delay > 0:
-        await asyncio.sleep(delay)
-    if not db_service.claim_alert_dispatch(incident_id):
-        return
-
-    incident = _include_latest_location(incident_id, incident)
+    if record is None or record.status != "sending":
+        raise RuntimeError("Claimed incident is missing from storage")
+    incident = _incident_request_from_record(record)
     contact = db_service.get_first_enabled_contact()
     if contact is None or contact.telegram_chat_id is None:
         db_service.set_incident_status(incident_id, "failed")
@@ -74,22 +79,43 @@ async def complete_queued_incident(
     db_service.save_risk_assessment(incident_id, assessment, source)
 
 
-def _include_latest_location(
-    incident_id: UUID, incident: IncidentRequest
-) -> IncidentRequest:
-    record = db_service.get_incident(incident_id)
-    location_events = (
-        [event for event in record.events if event.event_type == "location"]
-        if record is not None
-        else []
+def _incident_request_from_record(record: IncidentRecord) -> IncidentRequest:
+    timer_events = [
+        {
+            **event.data,
+            "occurred_at": event.occurred_at,
+        }
+        for event in record.events
+        if event.event_type == "timer"
+    ]
+    button_presses = [
+        {
+            **event.data,
+            "occurred_at": event.occurred_at,
+        }
+        for event in record.events
+        if event.event_type == "button"
+    ]
+    location_events = [
+        event for event in record.events if event.event_type == "location"
+    ]
+    latest_location = (
+        max(location_events, key=lambda event: event.occurred_at)
+        if location_events
+        else None
     )
-    if not location_events:
-        return incident
-    latest = max(location_events, key=lambda event: event.occurred_at)
-    location = LocationSnapshot.model_validate(
-        {**latest.data, "captured_at": latest.occurred_at}
+    location = (
+        LocationSnapshot.model_validate(
+            {**latest_location.data, "captured_at": latest_location.occurred_at}
+        )
+        if latest_location is not None
+        else None
     )
-    return incident.model_copy(update={"location": location})
+    return IncidentRequest(
+        timer_events=timer_events,
+        button_presses=button_presses,
+        location=location,
+    )
 
 
 def _alert_message(

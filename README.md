@@ -47,6 +47,7 @@ environment. Never put credentials in frontend code or commit `.env`.
 | `SUPABASE_SERVICE_ROLE_KEY` | Backend-only Supabase service-role key. |
 | `APP_BASE_URL` | Base URL used to create contact links; defaults to the local address. |
 | `ACCESS_TOKEN_SECRET` | Secret used to sign demo user sessions. |
+| `SCHEDULER_SECRET` | Secret required by the scheduled due-alert processor. |
 | `TELEGRAM_BOT_TOKEN` | Enables Telegram alert delivery. |
 | `TELEGRAM_BOT_USERNAME` | Used to create the contact's Telegram bot invite link. |
 | `TELEGRAM_WEBHOOK_SECRET` | Validates Telegram webhook requests. |
@@ -54,12 +55,67 @@ environment. Never put credentials in frontend code or commit `.env`.
 Generate a unique `ACCESS_TOKEN_SECRET` for each environment with
 `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Set it in the
 deployment environment so demo sessions remain verifiable across serverless
-instances.
+instances. Generate a separate `SCHEDULER_SECRET` the same way and use that
+same value in Vercel and the named Supabase Vault secret.
 
 To enable Supabase, apply [`supabase/schema.sql`](./supabase/schema.sql) in the
 Supabase SQL editor and set both Supabase variables. Without Supabase, sample
 contacts and incidents are loaded from `data/sample.json`; new records are
-process-local and are not durable across restarts or serverless instances.
+process-local, non-durable, and do not get dispatched automatically. This
+fallback is for local demos only. On Vercel, state-changing safety flows
+require Supabase persistence and a stable `ACCESS_TOKEN_SECRET`; they return
+HTTP 503 if either is missing.
+
+### Scheduled SOS delivery
+
+The SOS request stores a five-second cancellation deadline. A scheduled
+processor claims due incidents in Supabase before contacting Telegram, so
+repeated or concurrent scheduler calls cannot send the same incident twice.
+For deployed safety flows, configure `SUPABASE_URL`,
+`SUPABASE_SERVICE_ROLE_KEY`, `ACCESS_TOKEN_SECRET`, `SCHEDULER_SECRET`, and
+`APP_BASE_URL` in Vercel. Apply the SQL schema above and enable `pg_cron` and
+`pg_net` in the Supabase Database Extensions page. In Supabase Vault, store
+two named secrets:
+
+- `safety_scheduler_url`: `<APP_BASE_URL>/api/scheduler/process`
+- `safety_scheduler_secret`: the same value as `SCHEDULER_SECRET`
+
+Create the recurring job in the Supabase SQL editor:
+
+```sql
+select cron.schedule(
+  'process-due-safety-alerts',
+  '1 second',
+  $$
+  select net.http_post(
+    url := (
+      select decrypted_secret
+      from vault.decrypted_secrets
+      where name = 'safety_scheduler_url'
+    ),
+    headers := jsonb_build_object(
+      'Content-Type', 'application/json',
+      'X-Scheduler-Secret', (
+        select decrypted_secret
+        from vault.decrypted_secrets
+        where name = 'safety_scheduler_secret'
+      )
+    ),
+    body := '{}'::jsonb,
+    timeout_milliseconds := 5000
+  );
+  $$
+);
+```
+
+See the official [Supabase Cron](https://supabase.com/docs/guides/cron),
+[Cron quickstart](https://supabase.com/docs/guides/cron/quickstart),
+[pg_net](https://supabase.com/docs/guides/database/extensions/pg_net), and
+[Vault](https://supabase.com/docs/guides/database/vault) documentation.
+Supabase documents sub-minute schedules from one to 59 seconds on supported
+Postgres versions (15.1.1.61 or later). The one-second poll interval is not a
+zero-delay delivery guarantee: measure the actual Cron and HTTP timing in the
+deployed project before relying on it.
 
 To enable Gemini, provide a server-side API key. The risk-assessment input
 allows only timer events, location, and button presses. **A location snapshot
@@ -88,16 +144,20 @@ Telegram delivery is not simulated when credentials are missing; an alert
 queues, then its delivery status becomes failed.
 
 On Vercel, configure these values in the project's environment-variable
-settings. Vercel detects the FastAPI app from the Python dependencies and
-loads the ASGI `app` entrypoint. See the
-[Vercel Python runtime documentation](https://vercel.com/docs/functions/runtimes/python).
+settings and enable Vercel's [system environment
+variables](https://vercel.com/docs/environment-variables/system-environment-variables)
+so the app can enforce its deployed-storage requirements. Vercel detects the
+FastAPI app from the Python dependencies and loads the ASGI `app` entrypoint.
+See the [Vercel Python runtime
+documentation](https://vercel.com/docs/functions/runtimes/python).
 
 ## Demo flow
 
 1. Enter `12 + 3 =` to verify normal calculator behavior.
-2. For a full contact demo, first configure and link Telegram as described
-   above. Enter `2580 =` to queue an SOS; the server waits five seconds before
-   dispatch, so entering `1357 =` during that window cancels it.
+2. For a full contact demo, first configure Supabase Cron and link Telegram
+   as described above. Enter `2580 =` to queue an SOS; entering `1357 =`
+   during the five-second cancellation window cancels it. The scheduled
+   processor sends due alerts on its next poll.
 3. After dispatch, open the contact link from the Telegram message and select
    **I'm responding**. Open Settings with `1234 =` to view contacts and the
    latest incident risk advice.
@@ -118,6 +178,9 @@ response is `{"status":"healthy"}`.
   flows, not a complete account system.
 - Only the first enabled contact is notified. Multi-contact escalation,
   check-in timers, and repeated location updates are not implemented.
+- SOS delivery depends on Supabase Cron and can arrive after the five-second
+  cutoff because scheduler and HTTP timing vary. The local in-memory fallback
+  does not run a scheduler and is not durable.
 - Location is requested only after an incident is active. A browser may show
   a location permission prompt or system indicator, and a denied permission
   means no location is shared.

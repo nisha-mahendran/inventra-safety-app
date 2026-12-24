@@ -2,7 +2,7 @@ from hmac import compare_digest
 from pathlib import Path
 from uuid import UUID
 
-from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -21,7 +21,7 @@ from app.services.access_service import (
     create_demo_user_session,
     is_demo_user_token_valid,
 )
-from app.services.logic import complete_queued_incident, queue_incident
+from app.services.logic import process_due_incidents, queue_incident
 
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
@@ -45,7 +45,24 @@ def health() -> dict[str, str]:
     return {"status": "healthy"}
 
 
+def _require_deployment_configuration() -> None:
+    settings = get_settings()
+    if settings.vercel and (
+        settings.supabase_url is None
+        or settings.supabase_service_role_key is None
+        or settings.access_token_secret is None
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Deployed safety flows require Supabase and ACCESS_TOKEN_SECRET "
+                "to be configured"
+            ),
+        )
+
+
 def _require_demo_user(authorization: str | None) -> None:
+    _require_deployment_configuration()
     if authorization is None or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="A demo user session is required")
     token = authorization.removeprefix("Bearer ")
@@ -55,6 +72,7 @@ def _require_demo_user(authorization: str | None) -> None:
 
 @app.post("/api/demo/session", response_model=DemoSession)
 def create_demo_session() -> DemoSession:
+    _require_deployment_configuration()
     return create_demo_user_session()
 
 
@@ -85,15 +103,10 @@ def create_telegram_invite(
 @app.post("/api/incidents", response_model=IncidentResponse)
 def create_incident(
     incident: IncidentRequest,
-    background_tasks: BackgroundTasks,
     authorization: str | None = Header(default=None),
 ) -> IncidentResponse:
     _require_demo_user(authorization)
-    response = queue_incident(incident)
-    background_tasks.add_task(
-        complete_queued_incident, response.alert.incident_id, incident
-    )
-    return response
+    return queue_incident(incident)
 
 
 @app.get("/api/incidents/{incident_id}", response_model=IncidentRecord)
@@ -136,6 +149,7 @@ def save_incident_location(
 
 @app.get("/api/contact/incidents/{incident_id}", response_model=IncidentRecord)
 def read_contact_incident(incident_id: UUID, token: str) -> IncidentRecord:
+    _require_deployment_configuration()
     access = db_service.get_contact_incident(incident_id, token)
     if access is None:
         raise HTTPException(status_code=404, detail="Incident link is invalid or expired")
@@ -144,6 +158,7 @@ def read_contact_incident(incident_id: UUID, token: str) -> IncidentRecord:
 
 @app.post("/api/contact/incidents/{incident_id}/respond")
 def contact_respond(incident_id: UUID, token: str) -> dict[str, str]:
+    _require_deployment_configuration()
     if not db_service.respond_to_contact(incident_id, token):
         if db_service.get_contact_incident(incident_id, token) is None:
             raise HTTPException(
@@ -151,6 +166,27 @@ def contact_respond(incident_id: UUID, token: str) -> dict[str, str]:
             )
         raise HTTPException(status_code=409, detail="Incident is not awaiting a response")
     return {"status": "responding"}
+
+
+@app.post("/api/scheduler/process")
+async def process_scheduled_work(
+    x_scheduler_secret: str | None = Header(default=None),
+) -> dict[str, int]:
+    settings = get_settings()
+    if settings.scheduler_secret is None:
+        raise HTTPException(
+            status_code=503, detail="The scheduler secret is not configured"
+        )
+    if x_scheduler_secret is None or not compare_digest(
+        x_scheduler_secret, settings.scheduler_secret
+    ):
+        raise HTTPException(status_code=403, detail="Invalid scheduler secret")
+    if settings.supabase_url is None or settings.supabase_service_role_key is None:
+        raise HTTPException(
+            status_code=503, detail="The scheduler requires Supabase persistence"
+        )
+    _require_deployment_configuration()
+    return {"processed": await process_due_incidents()}
 
 
 @app.post("/api/telegram/webhook")
@@ -165,6 +201,7 @@ def telegram_webhook(
         or not compare_digest(x_telegram_bot_api_secret_token, expected_secret)
     ):
         raise HTTPException(status_code=403, detail="Invalid Telegram webhook secret")
+    _require_deployment_configuration()
 
     message = update.get("message")
     if isinstance(message, dict):

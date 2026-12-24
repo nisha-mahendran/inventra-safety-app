@@ -101,28 +101,37 @@ and the final changes are committed.
 
 ### Milestone 7 — Vercel-safe state and scheduled SOS dispatch (2 hours)
 
-**Vercel review:** The deployed `GET /health` and `GET /` both returned HTTP
-200. The 20 local tests pass, but they mock integrations and do not exercise
-multiple Vercel instances or function shutdown. SOS dispatch currently waits
-five seconds in a FastAPI `BackgroundTasks` task; demo incidents, contacts,
-invites, and contact links are process-local when Supabase is not configured.
-The demo signing secret is also process-local unless `ACCESS_TOKEN_SECRET` is
-set. These are not reliable cross-instance deployment guarantees.
+**Starting state:** The deployed `GET /health` and `GET /` returned HTTP 200.
+At the start of this milestone, the 20 local tests mocked integrations and
+did not exercise multiple Vercel instances or function shutdown. SOS dispatch
+waited five seconds in a FastAPI background task; demo state was process-local
+without Supabase, and the signing secret was process-local without
+`ACCESS_TOKEN_SECRET`.
+
+**Current code status:** The alert now stores a server-side due time and is
+processed by the authenticated scheduler endpoint with a conditional
+Supabase claim. The local test suite passes, but the deployed scheduler has
+not been configured or timing-tested; the two release checks below remain
+open.
 
 - **Tasks**
-  - Require stable `ACCESS_TOKEN_SECRET` and Supabase persistence for deployed
+  - [x] Require stable `ACCESS_TOKEN_SECRET` and Supabase persistence for deployed
     state-changing safety flows; keep the in-memory fallback for local demos
     only and make its non-durable status explicit.
-  - Replace the sleeping background task with a due-time record and an
+  - [x] Replace the sleeping background task with a due-time record and an
     idempotent, secret-protected endpoint that processes due work from
     Supabase. Check the secret with constant-time comparison and atomically
     claim each incident before sending.
-  - Configure Supabase Cron to call the endpoint; do not depend on a phone
+  - [ ] Configure Supabase Cron to call the endpoint; do not depend on a phone
     timer, a Vercel process staying warm, or FastAPI memory.
-  - Keep the five-second cancellation cutoff server-side and schedule the
+  - [x] Keep the five-second cancellation cutoff server-side and document a
     Supabase Cron poll at one-second intervals, which current Supabase Cron
-    documentation supports. Measure deployed scheduler/HTTP jitter and state
-    the observed delivery timing; do not claim zero-delay dispatch.
+    documentation supports.
+  - [ ] Measure deployed scheduler/HTTP jitter and state the observed delivery
+    timing; do not claim zero-delay dispatch.
+- **Automated checks**
+  - [x] Test scheduler authentication, due-only processing, atomic claims,
+    repeated invocations, and deployed configuration guards.
 - **Estimate:** 2 hours.
 - **Done when:** a queued incident survives separate Vercel invocations, can
   be cancelled only before its persisted deadline, and is sent at most once

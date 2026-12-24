@@ -400,6 +400,33 @@ def claim_alert_dispatch(incident_id: UUID) -> bool:
     return bool(result.data)
 
 
+def get_due_incident_ids(now: datetime, limit: int = 100) -> list[UUID]:
+    client = _client()
+    if client is None:
+        due_records = sorted(
+            (
+                record
+                for record in _demo_incidents.values()
+                if record.status == "queued"
+                and record.cancel_deadline is not None
+                and record.cancel_deadline <= now
+            ),
+            key=lambda record: record.cancel_deadline,
+        )
+        return [record.incident_id for record in due_records[:limit]]
+
+    result = (
+        client.table("incidents")
+        .select("id")
+        .eq("status", "queued")
+        .lte("cancel_deadline", now.isoformat())
+        .order("cancel_deadline")
+        .limit(limit)
+        .execute()
+    )
+    return [UUID(str(row["id"])) for row in result.data]
+
+
 def set_incident_status(
     incident_id: UUID,
     status: Literal["delivered", "responding", "failed"],
