@@ -139,6 +139,26 @@ has previously been shared, the alert says no location is available. On a
 credential-free local demo, timer state is process-local and the scheduled
 processor is not automatic.
 
+### Audio evidence
+
+Open Settings during an incident and choose **Record up to 60 seconds**.
+Recording stops automatically at 60 seconds or when stopped manually. The
+browser computes a SHA-256 fingerprint before upload; the backend checks it,
+stores the recording in the private `incident-evidence` Supabase Storage
+bucket, and saves its fingerprint and metadata in the database. **Verify
+recording** downloads the private object on the backend, recomputes its hash,
+and reports whether it is unchanged or altered. Contact links do not grant
+access to recordings.
+
+Apply the updated [`supabase/schema.sql`](./supabase/schema.sql) to create the
+private bucket and evidence table. Uploads are limited to 25 MB. On a local
+demo without Supabase, evidence is held in process memory only. If upload
+fails, the page keeps the recording
+available for retry while it remains open; it is not reported as saved until
+the backend confirms storage. Use HTTPS (localhost is also a secure browser
+context) and grant microphone access on the demo phone. Browser permission
+indicators may be visible, and a closed page cannot retry an unsaved recording.
+
 To enable Gemini, provide a server-side API key. The risk-assessment input
 allows only timer events, location, and button presses. **A location snapshot
 included in the risk request is sent to Gemini when Gemini is configured**, as
@@ -220,6 +240,8 @@ documentation](https://vercel.com/docs/functions/runtimes/python).
    check-in timer. Confirm it before its deadline, or leave it to expire and
    verify the scheduled contact alert, reachability label, and last-location
    timestamp in the automated tests.
+7. During an incident, open Settings, record a short audio clip, verify it,
+   and use the tests to confirm that altered bytes are detected.
 
 For a live smoke check, run
 `curl.exe -sS https://inventra-safety-app.vercel.app/health`; the expected

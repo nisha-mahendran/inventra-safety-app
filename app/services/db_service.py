@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import json
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -6,7 +8,10 @@ from threading import Lock
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
+import httpx
+from postgrest.exceptions import APIError
 from supabase import Client, create_client
+from storage3.exceptions import StorageException
 
 from app.config import get_settings
 from app.schemas import (
@@ -14,6 +19,8 @@ from app.schemas import (
     CheckInTimerRecord,
     ContactAttemptRecord,
     ContactRecord,
+    EvidenceReceipt,
+    EvidenceVerification,
     IncidentEvent,
     IncidentRecord,
     IncidentRequest,
@@ -27,6 +34,14 @@ from app.services.access_service import token_hash
 _CANCEL_WINDOW = timedelta(seconds=5)
 _CONTACT_LINK_LIFETIME = timedelta(minutes=15)
 _SAMPLE_DATA_PATH = Path(__file__).resolve().parents[2] / "data" / "sample.json"
+_EVIDENCE_BUCKET = "incident-evidence"
+_EVIDENCE_EXTENSIONS = {
+    "audio/webm": "webm",
+    "audio/ogg": "ogg",
+    "audio/mp4": "m4a",
+    "audio/mpeg": "mp3",
+    "audio/wav": "wav",
+}
 
 
 def _load_sample_data() -> tuple[dict[UUID, IncidentRecord], list[ContactRecord]]:
@@ -56,7 +71,20 @@ _demo_check_in_timer: dict[str, Any] = {
     "incident_id": None,
     "events": [],
 }
+_demo_evidence: dict[UUID, tuple[EvidenceReceipt, bytes]] = {}
 _demo_state_lock = Lock()
+
+
+class EvidenceConflictError(Exception):
+    pass
+
+
+class EvidenceNotReadyError(Exception):
+    pass
+
+
+class EvidenceStorageError(Exception):
+    pass
 
 
 def _client() -> Client | None:
@@ -64,6 +92,169 @@ def _client() -> Client | None:
     if settings.supabase_url is None or settings.supabase_service_role_key is None:
         return None
     return create_client(settings.supabase_url, settings.supabase_service_role_key)
+
+
+def _evidence_receipt(row: dict[str, Any]) -> EvidenceReceipt:
+    return EvidenceReceipt(
+        incident_id=UUID(str(row["incident_id"])),
+        fingerprint=row["fingerprint"],
+        status=row["status"],
+        content_type=row["content_type"],
+        byte_size=row["byte_size"],
+        uploaded_at=row["uploaded_at"],
+    )
+
+
+def store_incident_evidence(
+    incident_id: UUID,
+    contents: bytes,
+    fingerprint: str,
+    content_type: str,
+) -> EvidenceReceipt:
+    client = _client()
+    now = datetime.now(timezone.utc)
+    extension = _EVIDENCE_EXTENSIONS[content_type]
+    storage_path = f"{incident_id}/recording.{extension}"
+
+    if client is None:
+        with _demo_state_lock:
+            existing = _demo_evidence.get(incident_id)
+            if existing is not None:
+                receipt, _ = existing
+                if not hmac.compare_digest(receipt.fingerprint, fingerprint):
+                    raise EvidenceConflictError(
+                        "Evidence already exists for this incident"
+                    )
+                return receipt.model_copy(deep=True)
+            receipt = EvidenceReceipt(
+                incident_id=incident_id,
+                fingerprint=fingerprint,
+                status="saved",
+                content_type=content_type,
+                byte_size=len(contents),
+                uploaded_at=now,
+            )
+            _demo_evidence[incident_id] = (receipt, contents)
+            return receipt.model_copy(deep=True)
+
+    try:
+        evidence_query = (
+            client.table("incident_evidence")
+            .select(
+                "incident_id,fingerprint,content_type,byte_size,status,uploaded_at"
+            )
+            .eq("incident_id", str(incident_id))
+            .limit(1)
+            .execute()
+        )
+        evidence_rows: list[dict[str, Any]] = evidence_query.data
+        if not evidence_rows:
+            client.table("incident_evidence").upsert(
+                {
+                    "incident_id": str(incident_id),
+                    "fingerprint": fingerprint,
+                    "content_type": content_type,
+                    "byte_size": len(contents),
+                    "storage_path": storage_path,
+                    "status": "pending",
+                    "uploaded_at": None,
+                },
+                on_conflict="incident_id",
+                ignore_duplicates=True,
+            ).execute()
+            evidence_query = (
+                client.table("incident_evidence")
+                .select(
+                    "incident_id,fingerprint,content_type,byte_size,status,"
+                    "uploaded_at,storage_path"
+                )
+                .eq("incident_id", str(incident_id))
+                .limit(1)
+                .execute()
+            )
+            evidence_rows = evidence_query.data
+        if not evidence_rows:
+            raise EvidenceStorageError("Evidence upload could not be reserved")
+
+        row = evidence_rows[0]
+        if (
+            not hmac.compare_digest(row["fingerprint"], fingerprint)
+            or row["content_type"] != content_type
+            or row["byte_size"] != len(contents)
+        ):
+            raise EvidenceConflictError("Evidence already exists for this incident")
+        if row["status"] == "saved":
+            return _evidence_receipt(row)
+
+        client.storage.from_(_EVIDENCE_BUCKET).upload(
+            path=storage_path,
+            file=contents,
+            file_options={"content-type": content_type, "upsert": "true"},
+        )
+        upload_time = datetime.now(timezone.utc)
+        saved_query = (
+            client.table("incident_evidence")
+            .update({"status": "saved", "uploaded_at": upload_time.isoformat()})
+            .eq("incident_id", str(incident_id))
+            .eq("fingerprint", fingerprint)
+            .select(
+                "incident_id,fingerprint,content_type,byte_size,status,uploaded_at"
+            )
+            .execute()
+        )
+        saved_rows: list[dict[str, Any]] = saved_query.data
+        if not saved_rows:
+            raise EvidenceStorageError("Evidence upload was not recorded")
+        return _evidence_receipt(saved_rows[0])
+    except (APIError, StorageException, httpx.HTTPError) as error:
+        raise EvidenceStorageError("Evidence storage is unavailable") from error
+
+
+def verify_incident_evidence(
+    incident_id: UUID,
+) -> EvidenceVerification | None:
+    client = _client()
+    if client is None:
+        with _demo_state_lock:
+            evidence = _demo_evidence.get(incident_id)
+            if evidence is None:
+                return None
+            receipt, contents = evidence
+    else:
+        try:
+            result = (
+                client.table("incident_evidence")
+                .select(
+                    "incident_id,fingerprint,content_type,byte_size,status,"
+                    "uploaded_at,storage_path"
+                )
+                .eq("incident_id", str(incident_id))
+                .limit(1)
+                .execute()
+            )
+            rows: list[dict[str, Any]] = result.data
+            if not rows:
+                return None
+            row = rows[0]
+            if row["status"] != "saved":
+                raise EvidenceNotReadyError("Evidence upload is not complete")
+            receipt = _evidence_receipt(row)
+            contents = client.storage.from_(_EVIDENCE_BUCKET).download(
+                row["storage_path"]
+            )
+        except (APIError, StorageException, httpx.HTTPError) as error:
+            raise EvidenceStorageError("Evidence storage is unavailable") from error
+
+    actual_fingerprint = hashlib.sha256(contents).hexdigest()
+    return EvidenceVerification(
+        incident_id=incident_id,
+        fingerprint=receipt.fingerprint,
+        result=(
+            "unchanged"
+            if hmac.compare_digest(receipt.fingerprint, actual_fingerprint)
+            else "altered"
+        ),
+    )
 
 
 def _events_for_incident(incident: IncidentRequest) -> list[IncidentEvent]:

@@ -73,6 +73,29 @@
         <p id="timer-status" class="panel-message" role="status" aria-live="polite">
           Loading check-in timer...
         </p>
+        <h3>Audio evidence</h3>
+        <p class="panel-message">
+          Record up to 60 seconds during an incident. The recording uploads to
+          private storage with a SHA-256 fingerprint. Browser microphone
+          permission indicators may be visible.
+        </p>
+        <div class="timer-actions">
+          <button id="start-recording" class="contact-action" type="button" disabled>
+            Record up to 60 seconds
+          </button>
+          <button id="stop-recording" class="contact-action" type="button" hidden>
+            Stop recording
+          </button>
+          <button id="retry-evidence" class="contact-action" type="button" hidden>
+            Retry upload
+          </button>
+          <button id="verify-evidence" class="contact-action" type="button" hidden>
+            Verify recording
+          </button>
+        </div>
+        <p id="evidence-status" class="panel-message" role="status" aria-live="polite">
+          Start an incident to record evidence.
+        </p>
         <h3>Trusted contacts</h3>
         <p id="contacts-status" class="panel-message">Loading contacts...</p>
         <ul id="contact-list" class="contact-list"></ul>

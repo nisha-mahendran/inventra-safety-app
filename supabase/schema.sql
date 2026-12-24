@@ -41,6 +41,36 @@ create table if not exists public.events (
 create index if not exists events_incident_id_occurred_at_idx
     on public.events (incident_id, occurred_at);
 
+insert into storage.buckets (
+    id, name, public, file_size_limit, allowed_mime_types
+)
+values (
+    'incident-evidence',
+    'incident-evidence',
+    false,
+    26214400,
+    array['audio/webm', 'audio/ogg', 'audio/mp4', 'audio/mpeg', 'audio/wav']
+)
+on conflict (id) do update
+set public = false,
+    file_size_limit = excluded.file_size_limit,
+    allowed_mime_types = excluded.allowed_mime_types;
+
+create table if not exists public.incident_evidence (
+    incident_id uuid primary key references public.incidents (id) on delete cascade,
+    fingerprint text not null check (fingerprint ~ '^[0-9a-f]{64}$'),
+    content_type text not null check (
+        content_type in ('audio/webm', 'audio/ogg', 'audio/mp4', 'audio/mpeg', 'audio/wav')
+    ),
+    byte_size bigint not null check (byte_size > 0 and byte_size <= 26214400),
+    storage_path text not null unique,
+    status text not null check (status in ('pending', 'saved')),
+    uploaded_at timestamptz
+);
+
+alter table public.incident_evidence enable row level security;
+grant select, insert, update on public.incident_evidence to service_role;
+
 create table if not exists public.check_in_timers (
     id smallint primary key check (id = 1),
     status text not null check (status in ('idle', 'active', 'expired')),

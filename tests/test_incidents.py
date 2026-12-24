@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -1610,3 +1611,219 @@ def test_supabase_timer_expiry_uses_scheduler_rpc(
             },
         )
     ]
+
+
+def test_evidence_upload_retries_idempotently_and_detects_tampering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        db_service,
+        "get_settings",
+        lambda: Settings(supabase_url=None, supabase_service_role_key=None),
+    )
+    monkeypatch.setattr(main, "get_settings", lambda: Settings())
+    monkeypatch.setattr(db_service, "_demo_incidents", {})
+    monkeypatch.setattr(db_service, "_demo_evidence", {})
+    incident_id = db_service.create_queued_incident(IncidentRequest()).incident_id
+    client = TestClient(main.app)
+    token = client.post("/api/demo/session").json()["access_token"]
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "audio/webm",
+        "X-Content-SHA256": hashlib.sha256(b"recorded audio").hexdigest(),
+    }
+
+    first = client.post(
+        f"/api/incidents/{incident_id}/evidence",
+        content=b"recorded audio",
+        headers=headers,
+    )
+    retry = client.post(
+        f"/api/incidents/{incident_id}/evidence",
+        content=b"recorded audio",
+        headers=headers,
+    )
+    verified = client.post(
+        f"/api/incidents/{incident_id}/evidence/verify",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert first.status_code == 200
+    assert first.json() == retry.json()
+    assert first.json()["status"] == "saved"
+    assert verified.json()["result"] == "unchanged"
+    db_service._demo_evidence[incident_id] = (
+        db_service._demo_evidence[incident_id][0],
+        b"altered audio",
+    )
+    altered = client.post(
+        f"/api/incidents/{incident_id}/evidence/verify",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert altered.status_code == 200
+    assert altered.json()["result"] == "altered"
+    assert len(db_service._demo_evidence) == 1
+
+
+def test_evidence_endpoints_reject_unauthorized_and_invalid_uploads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        db_service,
+        "get_settings",
+        lambda: Settings(supabase_url=None, supabase_service_role_key=None),
+    )
+    monkeypatch.setattr(main, "get_settings", lambda: Settings())
+    monkeypatch.setattr(db_service, "_demo_incidents", {})
+    monkeypatch.setattr(db_service, "_demo_evidence", {})
+    incident_id = db_service.create_queued_incident(IncidentRequest()).incident_id
+    client = TestClient(main.app)
+    token = client.post("/api/demo/session").json()["access_token"]
+    user_headers = {"Authorization": f"Bearer {token}"}
+
+    unauthorized = client.post(
+        f"/api/incidents/{incident_id}/evidence",
+        content=b"recorded audio",
+        headers={
+            "Content-Type": "audio/webm",
+            "X-Content-SHA256": hashlib.sha256(b"recorded audio").hexdigest(),
+        },
+    )
+    unsupported = client.post(
+        f"/api/incidents/{incident_id}/evidence",
+        content=b"recorded audio",
+        headers={
+            **user_headers,
+            "Content-Type": "text/plain",
+            "X-Content-SHA256": hashlib.sha256(b"recorded audio").hexdigest(),
+        },
+    )
+    mismatched = client.post(
+        f"/api/incidents/{incident_id}/evidence",
+        content=b"recorded audio",
+        headers={
+            **user_headers,
+            "Content-Type": "audio/webm",
+            "X-Content-SHA256": "0" * 64,
+        },
+    )
+    contact_attempt = client.post(
+        f"/api/contact/incidents/{incident_id}/evidence?token=contact-token",
+        content=b"recorded audio",
+    )
+
+    assert unauthorized.status_code == 401
+    assert unsupported.status_code == 415
+    assert mismatched.status_code == 422
+    assert contact_attempt.status_code == 404
+
+
+def test_supabase_evidence_upload_uses_private_storage_and_is_idempotent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    incident_id = UUID("574906f2-bca3-465f-ad0a-c74cf60d48cd")
+    rows: dict[str, dict[str, object]] = {}
+    files: dict[str, bytes] = {}
+    uploads: list[str] = []
+
+    class FakeQuery:
+        def __init__(self) -> None:
+            self.operation = "select"
+            self.values: dict[str, object] = {}
+            self.filters: dict[str, str] = {}
+
+        def select(self, _: str) -> "FakeQuery":
+            return self
+
+        def eq(self, key: str, value: str) -> "FakeQuery":
+            self.filters[key] = value
+            return self
+
+        def limit(self, _: int) -> "FakeQuery":
+            return self
+
+        def upsert(
+            self,
+            values: dict[str, object],
+            *,
+            on_conflict: str,
+            ignore_duplicates: bool,
+        ) -> "FakeQuery":
+            assert on_conflict == "incident_id"
+            assert ignore_duplicates
+            self.operation = "upsert"
+            self.values = values
+            return self
+
+        def update(self, values: dict[str, object]) -> "FakeQuery":
+            self.operation = "update"
+            self.values = values
+            return self
+
+        def execute(self) -> SimpleNamespace:
+            key = self.filters.get("incident_id")
+            if self.operation == "upsert":
+                key = str(self.values["incident_id"])
+                rows.setdefault(key, dict(self.values))
+                return SimpleNamespace(data=[])
+            row = rows.get(key or "")
+            if self.operation == "update" and row is not None:
+                row.update(self.values)
+            return SimpleNamespace(data=[row] if row is not None else [])
+
+    class FakeBucket:
+        def upload(
+            self,
+            *,
+            path: str,
+            file: bytes,
+            file_options: dict[str, str],
+        ) -> None:
+            assert file_options["content-type"] == "audio/webm"
+            assert file_options["upsert"] == "true"
+            uploads.append(path)
+            files[path] = file
+
+        def download(self, path: str) -> bytes:
+            return files[path]
+
+    class FakeStorage:
+        def from_(self, bucket: str) -> FakeBucket:
+            assert bucket == "incident-evidence"
+            return FakeBucket()
+
+    class FakeClient:
+        storage = FakeStorage()
+
+        def table(self, _: str) -> FakeQuery:
+            return FakeQuery()
+
+    monkeypatch.setattr(
+        db_service,
+        "get_settings",
+        lambda: Settings(
+            supabase_url="https://example.supabase.co",
+            supabase_service_role_key="test-key",
+        ),
+    )
+    monkeypatch.setattr(db_service, "create_client", lambda *_: FakeClient())
+    contents = b"persisted audio"
+    fingerprint = hashlib.sha256(contents).hexdigest()
+
+    first = db_service.store_incident_evidence(
+        incident_id, contents, fingerprint, "audio/webm"
+    )
+    retry = db_service.store_incident_evidence(
+        incident_id, contents, fingerprint, "audio/webm"
+    )
+    verified = db_service.verify_incident_evidence(incident_id)
+
+    assert first == retry
+    assert len(rows) == 1
+    assert len(uploads) == 1
+    assert verified is not None
+    assert verified.result == "unchanged"
+    files[uploads[0]] = b"altered audio"
+    altered = db_service.verify_incident_evidence(incident_id)
+    assert altered is not None
+    assert altered.result == "altered"

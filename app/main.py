@@ -1,8 +1,11 @@
+import hashlib
+import hmac
+import re
 from hmac import compare_digest
 from pathlib import Path
 from uuid import UUID
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -13,6 +16,8 @@ from app.schemas import (
     ContactLink,
     ContactRecord,
     DemoSession,
+    EvidenceReceipt,
+    EvidenceVerification,
     IncidentRecord,
     IncidentRequest,
     IncidentResponse,
@@ -27,6 +32,14 @@ from app.services.logic import process_due_incidents, queue_incident
 
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+MAX_EVIDENCE_BYTES = 25 * 1024 * 1024
+ALLOWED_EVIDENCE_TYPES = {
+    "audio/webm",
+    "audio/ogg",
+    "audio/mp4",
+    "audio/mpeg",
+    "audio/wav",
+}
 
 app = FastAPI()
 app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
@@ -159,6 +172,82 @@ def save_incident_location(
             raise HTTPException(status_code=404, detail="Incident not found")
         raise HTTPException(status_code=409, detail="Incident is no longer active")
     return {"status": "saved"}
+
+
+@app.post(
+    "/api/incidents/{incident_id}/evidence",
+    response_model=EvidenceReceipt,
+)
+async def upload_incident_evidence(
+    incident_id: UUID,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_content_sha256: str | None = Header(default=None),
+) -> EvidenceReceipt:
+    _require_demo_user(authorization)
+    if db_service.get_incident(incident_id) is None:
+        raise HTTPException(status_code=404, detail="Incident not found")
+
+    content_type = request.headers.get("content-type", "")
+    content_type = content_type.split(";", maxsplit=1)[0].strip().lower()
+    if content_type not in ALLOWED_EVIDENCE_TYPES:
+        raise HTTPException(
+            status_code=415,
+            detail="Use a supported audio recording format",
+        )
+    if x_content_sha256 is None or re.fullmatch(
+        r"[0-9a-fA-F]{64}", x_content_sha256
+    ) is None:
+        raise HTTPException(
+            status_code=400, detail="A valid SHA-256 fingerprint is required"
+        )
+
+    chunks: list[bytes] = []
+    byte_size = 0
+    async for chunk in request.stream():
+        byte_size += len(chunk)
+        if byte_size > MAX_EVIDENCE_BYTES:
+            raise HTTPException(status_code=413, detail="Recording exceeds 25 MB")
+        chunks.append(chunk)
+    contents = b"".join(chunks)
+    if not contents:
+        raise HTTPException(status_code=400, detail="The recording is empty")
+
+    fingerprint = hashlib.sha256(contents).hexdigest()
+    if not hmac.compare_digest(fingerprint, x_content_sha256.lower()):
+        raise HTTPException(
+            status_code=422, detail="The recording fingerprint does not match"
+        )
+    try:
+        return db_service.store_incident_evidence(
+            incident_id, contents, fingerprint, content_type
+        )
+    except db_service.EvidenceConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except db_service.EvidenceStorageError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
+@app.post(
+    "/api/incidents/{incident_id}/evidence/verify",
+    response_model=EvidenceVerification,
+)
+def verify_incident_evidence(
+    incident_id: UUID,
+    authorization: str | None = Header(default=None),
+) -> EvidenceVerification:
+    _require_demo_user(authorization)
+    if db_service.get_incident(incident_id) is None:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    try:
+        verification = db_service.verify_incident_evidence(incident_id)
+    except db_service.EvidenceNotReadyError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except db_service.EvidenceStorageError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    if verification is None:
+        raise HTTPException(status_code=404, detail="No saved evidence was found")
+    return verification
 
 
 @app.get("/api/check-in-timer", response_model=CheckInTimerRecord)

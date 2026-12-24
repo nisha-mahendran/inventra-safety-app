@@ -32,6 +32,21 @@ class LocationSnapshot(StrictModel):
     captured_at: datetime
 
 
+class EvidenceReceipt(StrictModel):
+    incident_id: UUID
+    fingerprint: str
+    status: Literal["saved"]
+    content_type: str
+    byte_size: int
+    uploaded_at: datetime
+
+
+class EvidenceVerification(StrictModel):
+    incident_id: UUID
+    fingerprint: str
+    result: Literal["unchanged", "altered"]
+
+
 class ButtonPress(StrictModel):
     button: Literal["sos", "cancel", "duress", "check_in", "respond"]
     occurred_at: datetime

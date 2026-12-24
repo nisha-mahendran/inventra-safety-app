@@ -231,12 +231,12 @@ reported zero processed items.
 ### Milestone 10 — 60-second audio and tamper check (1.5 hours)
 
 - **Tasks**
-  - Record at most 60 seconds, stop automatically at the limit, and compute a
-    SHA-256 fingerprint before upload.
-  - Upload the recording and fingerprint to private Supabase Storage/database
-    records; provide a verification action that recomputes the fingerprint
-    and reports unchanged or altered.
-  - Keep a failed upload on the phone and retry while the app is open; show
+  - [x] Record at most 60 seconds, stop automatically at the limit, and compute
+    a SHA-256 fingerprint before upload.
+  - [x] Upload the recording and fingerprint to private Supabase
+    Storage/database records; provide a verification action that recomputes
+    the fingerprint and reports unchanged or altered.
+  - [x] Keep a failed upload on the phone and retry while the app is open; show
     explicit permission, upload, and verification errors.
 - **Estimate:** 1.5 hours.
 - **Done when:** an uploaded recording can be verified as unchanged, a
@@ -245,12 +245,27 @@ reported zero processed items.
 - **Tests:** mocked microphone/storage flows, 60-second limit, permission
   denial, retry without duplicate evidence, matching/mismatching fingerprints,
   and contact access restrictions.
-- **Manual setup:** apply the evidence SQL, create a private Supabase Storage
-  bucket with access policies, configure HTTPS on the deployed app, and test
-  microphone permission on the demo phone. No new client-side secret.
+- **Manual setup:** apply the evidence SQL, which creates the private
+  Supabase Storage bucket and evidence table; configure HTTPS on the deployed
+  app and test microphone permission on the demo phone. The service-role key
+  is backend-only; no client-side storage policy or secret is added.
 - **Design assumption:** no recording/evidence screenshot exists in
   `docs/design/`; use the existing settings panel and status styles, and
   assume browser permission indicators remain visible.
+- **Current code status:** Settings record up to 60 seconds, upload a
+  client-computed SHA-256 fingerprint to private Supabase Storage, and retain
+  failed uploads for retry while the page remains open. The authenticated
+  verification endpoint re-downloads the recording and compares its hash.
+  The sample-data fallback keeps audio process-local. Contacts have no
+  evidence endpoint. The updated SQL still needs to be applied to the deployed
+  Supabase project, and microphone permission must be tested on the demo phone.
+- **Validation:** The full local pytest suite passes. Focused tests cover
+  user-only upload access, rejected media types and mismatched fingerprints,
+  retry idempotency, mocked private storage, and detection of altered bytes.
+  A local browser check with mocked microphone/storage behavior exercised
+  permission denial, automatic stop at the 60-second timeout, failed-upload
+  retry, and verification. Real microphone permission still needs a manual
+  phone check.
 
 ### Milestone 11 — Location updates and offline alert queue (2 hours)
 
