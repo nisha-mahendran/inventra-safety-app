@@ -63,3 +63,10 @@ alter table public.events enable row level security;
 alter table public.contacts enable row level security;
 alter table public.incident_contact_links enable row level security;
 alter table public.contact_link_tokens enable row level security;
+
+grant usage on schema public to service_role;
+grant select, insert, update on public.incidents to service_role;
+grant select, insert on public.events to service_role;
+grant select, update on public.contacts to service_role;
+grant select, insert on public.incident_contact_links to service_role;
+grant select, insert, delete on public.contact_link_tokens to service_role;

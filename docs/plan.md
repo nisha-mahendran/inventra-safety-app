@@ -110,13 +110,15 @@ without Supabase, and the signing secret was process-local without
 
 **Current code status:** The alert stores a server-side due time and is
 processed by the authenticated scheduler endpoint with a conditional
-Supabase claim. The local test suite passes. Production `/` and `/health`
-return HTTP 200, and an unauthenticated scheduler request is rejected. The
-one-second Supabase Cron job and Vault entries were configured, but its
-authenticated requests returned HTTP 500, so the job is paused while the
-runtime error is diagnosed. The first enabled contact is not linked to
-Telegram, so no live test alert has been sent and delivery timing is
-unmeasured; both release checks remain open.
+Supabase claim. The local suite passes all 25 tests. Production `/` and
+`/health` return HTTP 200, and the scheduler rejects unauthenticated calls.
+The first authenticated Cron calls exposed missing `service_role` table
+privileges; those grants are now in the schema and applied to Supabase. The
+one-second Cron job is active again, and recent scheduled HTTP calls return
+200 with no due incidents. Invite creation now succeeds, but the first
+enabled contact remains unlinked and no Telegram webhook callback is visible
+in Vercel logs. No live test alert has been sent, so delivery timing remains
+unmeasured.
 
 - **Tasks**
   - [x] Require stable `ACCESS_TOKEN_SECRET` and Supabase persistence for deployed
@@ -126,7 +128,7 @@ unmeasured; both release checks remain open.
     idempotent, secret-protected endpoint that processes due work from
     Supabase. Check the secret with constant-time comparison and atomically
     claim each incident before sending.
-  - [ ] Configure Supabase Cron to call the endpoint; do not depend on a phone
+  - [x] Configure Supabase Cron to call the endpoint; do not depend on a phone
     timer, a Vercel process staying warm, or FastAPI memory.
   - [x] Keep the five-second cancellation cutoff server-side and document a
     Supabase Cron poll at one-second intervals, which current Supabase Cron
