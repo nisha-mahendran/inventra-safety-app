@@ -6,6 +6,48 @@ Gemini risk advice. It is a prototype, not an emergency service.
 
 Live demo: https://inventra-safety-app.vercel.app/
 
+## System Architecture
+
+```mermaid
+flowchart TD
+  subgraph frontend["Frontend"]
+    calculator["Calculator UI<br/>2580 SOS | 1357 Cancel<br/>9999 Duress | 1234 Settings"]
+    timer["Check-in Timer<br/>30s heartbeat"]
+    recorder["Web Audio Recorder"]
+    hasher["Client SHA-256 Hasher"]
+    recorder --> hasher
+  end
+
+  subgraph backend["FastAPI Backend - app/"]
+    routes["API endpoints<br/>Incidents and timers<br/>Evidence upload and verify<br/>Scheduler and Telegram webhook"]
+    sos["SOS Queue and Escalation Scheduler"]
+    gemini_advisor["Gemini Risk Advisor<br/>advisory after alert dispatch"]
+    evidence["Evidence Upload and SHA-256 Verifier"]
+    routes --> sos
+    routes --> evidence
+    sos --> gemini_advisor
+  end
+
+  subgraph integrations["External and Persistence"]
+    cron["Supabase pg_cron<br/>1s scheduler"]
+    postgres[("Supabase PostgreSQL")]
+    bucket["Private Storage Bucket"]
+    gemini["Google Gemini API"]
+    telegram["Telegram Bot API"]
+  end
+
+  calculator --> routes
+  timer --> routes
+  hasher -->|"audio + fingerprint"| routes
+  cron -->|"scheduled HTTP request"| routes
+  sos <--> postgres
+  evidence <--> postgres
+  evidence <--> bucket
+  gemini_advisor --> gemini
+  sos --> telegram
+  telegram -->|"webhook updates"| routes
+```
+
 ## Run locally
 
 1. Use Python 3.13 (the version used for the project tests).
