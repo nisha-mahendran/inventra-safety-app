@@ -34,6 +34,7 @@ class LocationSnapshot(StrictModel):
 
 class EvidenceReceipt(StrictModel):
     incident_id: UUID
+    recording_id: UUID
     fingerprint: str
     status: Literal["saved"]
     content_type: str
@@ -43,6 +44,7 @@ class EvidenceReceipt(StrictModel):
 
 class EvidenceVerification(StrictModel):
     incident_id: UUID
+    recording_id: UUID
     fingerprint: str
     result: Literal["unchanged", "altered"]
 

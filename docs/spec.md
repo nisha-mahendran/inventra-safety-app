@@ -48,11 +48,18 @@ Items marked *(proposed)* were not covered in the interview. Change any that are
 
 ## 6. Audio evidence
 
-- One **60-second** recording, uploaded when it stops.
-- The phone computes a SHA-256 fingerprint before upload. The server stores it.
+- When an alert is sent, recording starts automatically if the app is open and
+  microphone access is available. Save a separate recording every **60 seconds**
+  until the user or an authorized contact closes the incident as safe; upload
+  the final, shorter segment on closure.
+- The phone computes a SHA-256 fingerprint for each segment before upload. The
+  server stores each recording and fingerprint separately.
 - Verification recomputes the fingerprint and reports **unchanged** or **altered**.
 - *(proposed)* Send the fingerprint in the contact's Telegram message as a second copy outside the database.
-- *(proposed)* A failed upload stays on the phone and retries.
+- *(proposed)* A failed upload stays available in the open app and retries.
+- A web app cannot record while it is closed, and a locked device or browser
+  may suspend recording; microphone permission is required and may show an
+  indicator.
 
 ## 7. Deletion
 

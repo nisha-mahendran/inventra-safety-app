@@ -57,7 +57,8 @@ set public = false,
     allowed_mime_types = excluded.allowed_mime_types;
 
 create table if not exists public.incident_evidence (
-    incident_id uuid primary key references public.incidents (id) on delete cascade,
+    incident_id uuid not null references public.incidents (id) on delete cascade,
+    recording_id uuid not null default gen_random_uuid(),
     fingerprint text not null check (fingerprint ~ '^[0-9a-f]{64}$'),
     content_type text not null check (
         content_type in ('audio/webm', 'audio/ogg', 'audio/mp4', 'audio/mpeg', 'audio/wav')
@@ -65,8 +66,47 @@ create table if not exists public.incident_evidence (
     byte_size bigint not null check (byte_size > 0 and byte_size <= 26214400),
     storage_path text not null unique,
     status text not null check (status in ('pending', 'saved')),
-    uploaded_at timestamptz
+    uploaded_at timestamptz,
+    primary key (recording_id)
 );
+
+alter table public.incident_evidence
+    add column if not exists recording_id uuid;
+update public.incident_evidence
+set recording_id = gen_random_uuid()
+where recording_id is null;
+alter table public.incident_evidence
+    alter column recording_id set default gen_random_uuid();
+alter table public.incident_evidence
+    alter column recording_id set not null;
+
+do $$
+declare
+    primary_key_name text;
+    primary_key_definition text;
+begin
+    select conname, pg_get_constraintdef(oid)
+    into primary_key_name, primary_key_definition
+    from pg_constraint
+    where conrelid = 'public.incident_evidence'::regclass
+      and contype = 'p';
+
+    if primary_key_definition is distinct from 'PRIMARY KEY (recording_id)' then
+        if primary_key_name is not null then
+            execute format(
+                'alter table public.incident_evidence drop constraint %I',
+                primary_key_name
+            );
+        end if;
+
+        alter table public.incident_evidence
+            add constraint incident_evidence_pkey primary key (recording_id);
+    end if;
+end;
+$$;
+
+create index if not exists incident_evidence_incident_uploaded_at_idx
+    on public.incident_evidence (incident_id, uploaded_at desc);
 
 alter table public.incident_evidence enable row level security;
 grant select, insert, update on public.incident_evidence to service_role;

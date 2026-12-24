@@ -1631,6 +1631,7 @@ def test_evidence_upload_retries_idempotently_and_detects_tampering(
         "Authorization": f"Bearer {token}",
         "Content-Type": "audio/webm",
         "X-Content-SHA256": hashlib.sha256(b"recorded audio").hexdigest(),
+        "X-Recording-ID": "654906f2-bca3-465f-ad0a-c74cf60d48cd",
     }
 
     first = client.post(
@@ -1652,17 +1653,33 @@ def test_evidence_upload_retries_idempotently_and_detects_tampering(
     assert first.json() == retry.json()
     assert first.json()["status"] == "saved"
     assert verified.json()["result"] == "unchanged"
-    db_service._demo_evidence[incident_id] = (
-        db_service._demo_evidence[incident_id][0],
+    first_recording_id = first.json()["recording_id"]
+    assert verified.json()["recording_id"] == first_recording_id
+    second_headers = {
+        **headers,
+        "X-Content-SHA256": hashlib.sha256(b"second recording").hexdigest(),
+        "X-Recording-ID": "754906f2-bca3-465f-ad0a-c74cf60d48cd",
+    }
+    second = client.post(
+        f"/api/incidents/{incident_id}/evidence",
+        content=b"second recording",
+        headers=second_headers,
+    )
+    assert second.status_code == 200
+    assert second.json()["recording_id"] != first_recording_id
+    assert len(db_service._demo_evidence) == 2
+    db_service._demo_evidence[(incident_id, UUID(first_recording_id))] = (
+        db_service._demo_evidence[(incident_id, UUID(first_recording_id))][0],
         b"altered audio",
     )
     altered = client.post(
-        f"/api/incidents/{incident_id}/evidence/verify",
+        f"/api/incidents/{incident_id}/evidence/verify"
+        f"?recording_id={first_recording_id}",
         headers={"Authorization": f"Bearer {token}"},
     )
     assert altered.status_code == 200
     assert altered.json()["result"] == "altered"
-    assert len(db_service._demo_evidence) == 1
+    assert len(db_service._demo_evidence) == 2
 
 
 def test_evidence_endpoints_reject_unauthorized_and_invalid_uploads(
@@ -1742,6 +1759,9 @@ def test_supabase_evidence_upload_uses_private_storage_and_is_idempotent(
         def limit(self, _: int) -> "FakeQuery":
             return self
 
+        def order(self, _: str, *, desc: bool = False) -> "FakeQuery":
+            return self
+
         def upsert(
             self,
             values: dict[str, object],
@@ -1749,7 +1769,7 @@ def test_supabase_evidence_upload_uses_private_storage_and_is_idempotent(
             on_conflict: str,
             ignore_duplicates: bool,
         ) -> "FakeQuery":
-            assert on_conflict == "incident_id"
+            assert on_conflict == "recording_id"
             assert ignore_duplicates
             self.operation = "upsert"
             self.values = values
@@ -1761,15 +1781,23 @@ def test_supabase_evidence_upload_uses_private_storage_and_is_idempotent(
             return self
 
         def execute(self) -> SimpleNamespace:
-            key = self.filters.get("incident_id")
+            key = self.filters.get("recording_id")
             if self.operation == "upsert":
-                key = str(self.values["incident_id"])
+                key = str(self.values["recording_id"])
                 rows.setdefault(key, dict(self.values))
                 return SimpleNamespace(data=[])
-            row = rows.get(key or "")
-            if self.operation == "update" and row is not None:
-                row.update(self.values)
-            return SimpleNamespace(data=[row] if row is not None else [])
+            if key is not None:
+                row = rows.get(key)
+                matching_rows = [row] if row is not None else []
+            else:
+                matching_rows = [
+                    row for row in rows.values()
+                    if row["incident_id"] == self.filters.get("incident_id")
+                ]
+            if self.operation == "update":
+                for row in matching_rows:
+                    row.update(self.values)
+            return SimpleNamespace(data=matching_rows[:1])
 
     class FakeBucket:
         def upload(
@@ -1809,21 +1837,33 @@ def test_supabase_evidence_upload_uses_private_storage_and_is_idempotent(
     monkeypatch.setattr(db_service, "create_client", lambda *_: FakeClient())
     contents = b"persisted audio"
     fingerprint = hashlib.sha256(contents).hexdigest()
+    recording_id = UUID("654906f2-bca3-465f-ad0a-c74cf60d48cd")
 
     first = db_service.store_incident_evidence(
-        incident_id, contents, fingerprint, "audio/webm"
+        incident_id, contents, fingerprint, "audio/webm", recording_id
     )
     retry = db_service.store_incident_evidence(
-        incident_id, contents, fingerprint, "audio/webm"
+        incident_id, contents, fingerprint, "audio/webm", recording_id
     )
-    verified = db_service.verify_incident_evidence(incident_id)
+    second_contents = b"second persisted audio"
+    second_recording = db_service.store_incident_evidence(
+        incident_id,
+        second_contents,
+        hashlib.sha256(second_contents).hexdigest(),
+        "audio/webm",
+        UUID("754906f2-bca3-465f-ad0a-c74cf60d48cd"),
+    )
+    verified = db_service.verify_incident_evidence(incident_id, recording_id)
 
     assert first == retry
-    assert len(rows) == 1
-    assert len(uploads) == 1
+    assert first.recording_id == retry.recording_id
+    assert first.recording_id != second_recording.recording_id
+    assert len(rows) == 2
+    assert len(uploads) == 2
     assert verified is not None
+    assert verified.recording_id == recording_id
     assert verified.result == "unchanged"
-    files[uploads[0]] = b"altered audio"
-    altered = db_service.verify_incident_evidence(incident_id)
+    files[f"{incident_id}/{recording_id}.webm"] = b"altered audio"
+    altered = db_service.verify_incident_evidence(incident_id, recording_id)
     assert altered is not None
     assert altered.result == "altered"

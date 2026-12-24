@@ -3,7 +3,7 @@ import hmac
 import re
 from hmac import compare_digest
 from pathlib import Path
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse
@@ -183,6 +183,7 @@ async def upload_incident_evidence(
     request: Request,
     authorization: str | None = Header(default=None),
     x_content_sha256: str | None = Header(default=None),
+    x_recording_id: UUID | None = Header(default=None),
 ) -> EvidenceReceipt:
     _require_demo_user(authorization)
     if db_service.get_incident(incident_id) is None:
@@ -220,7 +221,12 @@ async def upload_incident_evidence(
         )
     try:
         return db_service.store_incident_evidence(
-            incident_id, contents, fingerprint, content_type
+            incident_id,
+            contents,
+            fingerprint,
+            content_type,
+            x_recording_id
+            or uuid5(NAMESPACE_URL, f"{incident_id}:{fingerprint}"),
         )
     except db_service.EvidenceConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
@@ -235,12 +241,15 @@ async def upload_incident_evidence(
 def verify_incident_evidence(
     incident_id: UUID,
     authorization: str | None = Header(default=None),
+    recording_id: UUID | None = None,
 ) -> EvidenceVerification:
     _require_demo_user(authorization)
     if db_service.get_incident(incident_id) is None:
         raise HTTPException(status_code=404, detail="Incident not found")
     try:
-        verification = db_service.verify_incident_evidence(incident_id)
+        verification = db_service.verify_incident_evidence(
+            incident_id, recording_id
+        )
     except db_service.EvidenceNotReadyError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except db_service.EvidenceStorageError as error:

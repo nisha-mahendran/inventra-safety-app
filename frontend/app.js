@@ -15,7 +15,6 @@ const startTimerButton = document.querySelector("#start-timer");
 const confirmTimerButton = document.querySelector("#confirm-timer");
 const cancelTimerButton = document.querySelector("#cancel-timer");
 const startRecordingButton = document.querySelector("#start-recording");
-const stopRecordingButton = document.querySelector("#stop-recording");
 const retryEvidenceButton = document.querySelector("#retry-evidence");
 const verifyEvidenceButton = document.querySelector("#verify-evidence");
 const evidenceStatus = document.querySelector("#evidence-status");
@@ -36,13 +35,22 @@ let freshResult = false;
 let demoToken;
 let currentIncidentId;
 let currentIncidentEnded = false;
+let incidentRefreshPending = false;
 let currentCheckInTimer;
 let evidenceRecorder;
 let evidenceStopTimeout;
 let evidenceStream;
 let evidenceChunks = [];
-let pendingEvidence;
+let pendingEvidence = [];
+let evidenceUploadActive = false;
+let evidenceRetryTimeout;
+let recordingIncidentId;
+let recordingStartPending = false;
+let recordingStopRequested = false;
+let recordingAttemptedIncidentId;
 let savedEvidenceIncidentId;
+let savedEvidenceRecordingId;
+let savedEvidenceCount = 0;
 let shakeEnabled = false;
 let shakeDetector;
 let shakeConfigurationVersion = 0;
@@ -286,41 +294,54 @@ function requestIncidentLocation(incidentId, token, silent = false) {
 }
 
 async function refreshIncident(incidentId, token) {
-  const response = await fetch(`/api/incidents/${incidentId}`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (!response.ok) {
-    const error = await readError(response);
-    setStatus(error, true);
-    incidentStatus.textContent = error;
+  if (incidentRefreshPending) {
     return;
   }
+  incidentRefreshPending = true;
+  try {
+    const response = await fetch(`/api/incidents/${incidentId}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) {
+      const error = await readError(response);
+      setStatus(error, true);
+      incidentStatus.textContent = error;
+      return;
+    }
 
-  const record = await response.json();
-  if (incidentId === currentIncidentId) {
-    currentIncidentEnded = ["closed", "cancelled"].includes(record.status);
-  }
-  incidentStatus.textContent = incidentStatusText(record);
-  startRecordingButton.disabled = ["closed", "cancelled"].includes(record.status);
-  closeIncidentButton.hidden = ["closed", "cancelled"].includes(record.status);
-  attemptList.replaceChildren();
-  for (const attempt of record.contact_attempts) {
-    const item = document.createElement("li");
-    const status = attemptLabels[attempt.status] || attempt.status;
-    const accepted =
-      attempt.accepted_at && attempt.status !== "accepted"
-        ? " (Telegram accepted)"
-        : "";
-    item.textContent =
-      `Round ${attempt.round_number}: ${attempt.contact_name} — ` +
-      `${status}${accepted}`;
-    attemptList.append(item);
-  }
-  if (record.risk_assessment) {
-    const assessment = record.risk_assessment;
-    riskAssessment.textContent =
-      `Risk: ${assessment.risk_level}. ${assessment.reasons.join(" ")} ` +
-      `Next: ${assessment.next_action}`;
+    const record = await response.json();
+    if (incidentId === currentIncidentId) {
+      currentIncidentEnded = ["closed", "cancelled"].includes(record.status);
+      if (currentIncidentEnded) {
+        finishAutomaticRecording();
+        startRecordingButton.hidden = true;
+      } else if (record.status !== "queued") {
+        void startAutomaticRecording(incidentId);
+      }
+    }
+    incidentStatus.textContent = incidentStatusText(record);
+    closeIncidentButton.hidden = ["closed", "cancelled"].includes(record.status);
+    attemptList.replaceChildren();
+    for (const attempt of record.contact_attempts) {
+      const item = document.createElement("li");
+      const status = attemptLabels[attempt.status] || attempt.status;
+      const accepted =
+        attempt.accepted_at && attempt.status !== "accepted"
+          ? " (Telegram accepted)"
+          : "";
+      item.textContent =
+        `Round ${attempt.round_number}: ${attempt.contact_name} — ` +
+        `${status}${accepted}`;
+      attemptList.append(item);
+    }
+    if (record.risk_assessment) {
+      const assessment = record.risk_assessment;
+      riskAssessment.textContent =
+        `Risk: ${assessment.risk_level}. ${assessment.reasons.join(" ")} ` +
+        `Next: ${assessment.next_action}`;
+    }
+  } finally {
+    incidentRefreshPending = false;
   }
 }
 
@@ -338,7 +359,7 @@ function stopEvidenceStream() {
   }
 }
 
-function finishEvidenceRecording() {
+function finishEvidenceSegment() {
   if (!evidenceRecorder || evidenceRecorder.state === "inactive") {
     return;
   }
@@ -347,72 +368,121 @@ function finishEvidenceRecording() {
   evidenceRecorder.stop();
 }
 
-async function uploadPendingEvidence() {
-  if (!pendingEvidence) {
+function finishAutomaticRecording() {
+  recordingStopRequested = true;
+  window.clearTimeout(evidenceStopTimeout);
+  evidenceStopTimeout = undefined;
+  if (evidenceRecorder && evidenceRecorder.state !== "inactive") {
+    evidenceRecorder.stop();
     return;
   }
+  stopEvidenceStream();
+  recordingIncidentId = undefined;
+}
+
+function failEvidenceRecording(error) {
+  recordingStopRequested = true;
+  window.clearTimeout(evidenceStopTimeout);
+  evidenceStopTimeout = undefined;
+  evidenceRecorder = undefined;
+  stopEvidenceStream();
+  recordingIncidentId = undefined;
+  setEvidenceStatus(
+    error instanceof Error
+      ? `Audio recording failed: ${error.message}. Retry microphone access.`
+      : "Audio recording failed. Retry microphone access.",
+    true,
+  );
+  startRecordingButton.hidden = false;
+  startRecordingButton.disabled = false;
+}
+
+function enqueueEvidence(blob, incidentId) {
+  const contentType = blob.type.split(";", 1)[0].toLowerCase();
+  pendingEvidence.push({
+    blob,
+    contentType,
+    incidentId,
+    recordingId: crypto.randomUUID(),
+  });
+  retryEvidenceButton.hidden = false;
+  setEvidenceStatus("Saving an audio segment to private storage...");
+  void uploadPendingEvidence();
+}
+
+async function uploadPendingEvidence() {
+  if (evidenceUploadActive || pendingEvidence.length === 0) {
+    return;
+  }
+  evidenceUploadActive = true;
   retryEvidenceButton.disabled = true;
-  setEvidenceStatus("Preparing the recording fingerprint...");
   try {
-    const digest = await crypto.subtle.digest(
-      "SHA-256",
-      await pendingEvidence.blob.arrayBuffer(),
-    );
-    const fingerprint = Array.from(new Uint8Array(digest), (byte) =>
-      byte.toString(16).padStart(2, "0"),
-    ).join("");
-    const token = await getDemoToken();
-    const response = await fetch(
-      `/api/incidents/${pendingEvidence.incidentId}/evidence`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": pendingEvidence.contentType,
-          "X-Content-SHA256": fingerprint,
+    while (pendingEvidence.length > 0) {
+      const evidence = pendingEvidence[0];
+      setEvidenceStatus("Preparing the recording fingerprint...");
+      const digest = await crypto.subtle.digest(
+        "SHA-256",
+        await evidence.blob.arrayBuffer(),
+      );
+      const fingerprint = Array.from(new Uint8Array(digest), (byte) =>
+        byte.toString(16).padStart(2, "0"),
+      ).join("");
+      const token = await getDemoToken();
+      const response = await fetch(
+        `/api/incidents/${evidence.incidentId}/evidence`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": evidence.contentType,
+            "X-Content-SHA256": fingerprint,
+            "X-Recording-ID": evidence.recordingId,
+          },
+          body: evidence.blob,
         },
-        body: pendingEvidence.blob,
-      },
-    );
-    if (!response.ok) {
-      throw new Error(await readError(response));
+      );
+      if (!response.ok) {
+        throw new Error(await readError(response));
+      }
+      const receipt = await response.json();
+      pendingEvidence.shift();
+      savedEvidenceIncidentId = evidence.incidentId;
+      savedEvidenceRecordingId = receipt.recording_id;
+      savedEvidenceCount += 1;
+      verifyEvidenceButton.hidden = false;
     }
-    savedEvidenceIncidentId = pendingEvidence.incidentId;
-    pendingEvidence = undefined;
     retryEvidenceButton.hidden = true;
-    verifyEvidenceButton.hidden = false;
-    setEvidenceStatus("Recording saved with its SHA-256 fingerprint.");
+    setEvidenceStatus(
+      `${savedEvidenceCount} audio segment${savedEvidenceCount === 1 ? "" : "s"} ` +
+        "saved with SHA-256 fingerprints.",
+    );
   } catch (error) {
     retryEvidenceButton.hidden = false;
     setEvidenceStatus(
       error instanceof Error
-        ? `${error.message} The recording is still available to retry.`
-        : "The recording could not be uploaded. It is still available to retry.",
+        ? `${error.message} Unsaved audio remains available to retry while this page is open.`
+        : "An audio segment could not be uploaded. It remains available to retry while this page is open.",
       true,
     );
+    window.clearTimeout(evidenceRetryTimeout);
+    evidenceRetryTimeout = window.setTimeout(() => {
+      void uploadPendingEvidence();
+    }, 10000);
   } finally {
+    evidenceUploadActive = false;
     retryEvidenceButton.disabled = false;
-    startRecordingButton.disabled = !currentIncidentId || Boolean(pendingEvidence);
   }
 }
 
-async function startEvidenceRecording() {
-  if (!currentIncidentId) {
-    setEvidenceStatus("Start an incident before recording evidence.", true);
+function nextEvidenceSegment(incidentId) {
+  if (
+    !evidenceStream ||
+    recordingStopRequested ||
+    recordingIncidentId !== incidentId
+  ) {
     return;
   }
-  if (pendingEvidence) {
-    setEvidenceStatus("Retry the pending upload before recording again.", true);
-    return;
-  }
-  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-    setEvidenceStatus("Audio recording is not supported by this browser.", true);
-    return;
-  }
-
-  startRecordingButton.disabled = true;
   try {
-    evidenceStream = await navigator.mediaDevices.getUserMedia({ audio: true });
     const supportedTypes = [
       "audio/webm;codecs=opus",
       "audio/webm",
@@ -422,69 +492,105 @@ async function startEvidenceRecording() {
     const mimeType = supportedTypes.find((type) =>
       MediaRecorder.isTypeSupported(type),
     );
-    evidenceRecorder = mimeType
+    const recorder = mimeType
       ? new MediaRecorder(evidenceStream, { mimeType })
       : new MediaRecorder(evidenceStream);
+    evidenceRecorder = recorder;
     evidenceChunks = [];
     let recordingFailed = false;
-    const incidentId = currentIncidentId;
-    evidenceRecorder.addEventListener("dataavailable", (event) => {
+    recorder.addEventListener("dataavailable", (event) => {
       if (event.data.size > 0) {
         evidenceChunks.push(event.data);
       }
     });
-    evidenceRecorder.addEventListener("stop", () => {
-      stopEvidenceStream();
-      stopRecordingButton.hidden = true;
-      if (recordingFailed) {
-        evidenceRecorder = undefined;
-        evidenceChunks = [];
-        startRecordingButton.disabled = !currentIncidentId;
-        return;
-      }
-      const blob = new Blob(evidenceChunks, {
-        type: evidenceRecorder.mimeType || evidenceChunks[0]?.type || "audio/webm",
-      });
-      evidenceRecorder = undefined;
-      evidenceChunks = [];
-      if (blob.size === 0) {
-        setEvidenceStatus("The browser produced an empty recording.", true);
-        startRecordingButton.disabled = false;
-        return;
-      }
-      const contentType = blob.type.split(";", 1)[0].toLowerCase();
-      pendingEvidence = { blob, contentType, incidentId };
-      retryEvidenceButton.hidden = false;
-      setEvidenceStatus("Recording complete. Uploading to private storage...");
-      void uploadPendingEvidence();
-    });
-    evidenceRecorder.addEventListener("error", () => {
-      recordingFailed = true;
+    recorder.addEventListener("stop", () => {
       window.clearTimeout(evidenceStopTimeout);
       evidenceStopTimeout = undefined;
+      if (evidenceRecorder === recorder) {
+        evidenceRecorder = undefined;
+      }
+      if (!recordingFailed) {
+        const blob = new Blob(evidenceChunks, {
+          type: recorder.mimeType || evidenceChunks[0]?.type || "audio/webm",
+        });
+        if (blob.size > 0) {
+          enqueueEvidence(blob, incidentId);
+        } else {
+          setEvidenceStatus("The browser produced an empty audio segment.", true);
+        }
+      }
+      evidenceChunks = [];
+      if (
+        !recordingFailed &&
+        !recordingStopRequested &&
+        recordingIncidentId === incidentId &&
+        currentIncidentId === incidentId &&
+        !currentIncidentEnded
+      ) {
+        nextEvidenceSegment(incidentId);
+        return;
+      }
       stopEvidenceStream();
-      evidenceRecorder = undefined;
-      stopRecordingButton.hidden = true;
-      setEvidenceStatus("The browser could not record audio.", true);
+      recordingIncidentId = undefined;
     });
-    evidenceRecorder.start();
-    stopRecordingButton.hidden = false;
-    setEvidenceStatus("Recording... it stops automatically after 60 seconds.");
-    evidenceStopTimeout = window.setTimeout(finishEvidenceRecording, 60000);
+    recorder.addEventListener("error", () => {
+      recordingFailed = true;
+      failEvidenceRecording();
+    });
+    recorder.start();
+    setEvidenceStatus("Recording audio in 60-second segments until the incident is closed.");
+    evidenceStopTimeout = window.setTimeout(finishEvidenceSegment, 60000);
+  } catch (error) {
+    failEvidenceRecording(error);
+  }
+}
+
+async function startAutomaticRecording(incidentId) {
+  if (
+    recordingIncidentId === incidentId ||
+    recordingStartPending ||
+    recordingAttemptedIncidentId === incidentId ||
+    currentIncidentEnded ||
+    incidentId !== currentIncidentId
+  ) {
+    return;
+  }
+  recordingAttemptedIncidentId = incidentId;
+  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+    setEvidenceStatus("Audio recording is not supported by this browser.", true);
+    startRecordingButton.hidden = false;
+    return;
+  }
+
+  recordingStartPending = true;
+  startRecordingButton.disabled = true;
+  try {
+    evidenceStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (incidentId !== currentIncidentId || currentIncidentEnded) {
+      stopEvidenceStream();
+      return;
+    }
+    recordingIncidentId = incidentId;
+    recordingStopRequested = false;
+    startRecordingButton.hidden = true;
+    nextEvidenceSegment(incidentId);
   } catch (error) {
     stopEvidenceStream();
-    startRecordingButton.disabled = false;
+    startRecordingButton.hidden = false;
     setEvidenceStatus(
       error instanceof Error
         ? `Microphone permission or recording failed: ${error.message}`
         : "Microphone permission or recording failed.",
       true,
     );
+  } finally {
+    recordingStartPending = false;
+    startRecordingButton.disabled = false;
   }
 }
 
 async function verifySavedEvidence() {
-  if (!savedEvidenceIncidentId) {
+  if (!savedEvidenceIncidentId || !savedEvidenceRecordingId) {
     return;
   }
   verifyEvidenceButton.disabled = true;
@@ -492,7 +598,8 @@ async function verifySavedEvidence() {
   try {
     const token = await getDemoToken();
     const response = await fetch(
-      `/api/incidents/${savedEvidenceIncidentId}/evidence/verify`,
+      `/api/incidents/${savedEvidenceIncidentId}/evidence/verify` +
+        `?recording_id=${encodeURIComponent(savedEvidenceRecordingId)}`,
       {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
@@ -541,7 +648,9 @@ function renderCheckInTimer(timer) {
       currentIncidentId = timer.incident_id;
       currentIncidentEnded = false;
       if (demoToken) {
-        void refreshIncident(timer.incident_id, demoToken);
+        void refreshIncident(timer.incident_id, demoToken).catch((error) => {
+          console.error("Incident status could not be refreshed.", error);
+        });
       }
     }
     return;
@@ -709,8 +818,14 @@ async function startIncident({ silent = false } = {}) {
     const body = await response.json();
     currentIncidentId = body.alert.incident_id;
     currentIncidentEnded = false;
-    startRecordingButton.disabled = false;
-    setEvidenceStatus("Recording is available for this incident.");
+    recordingAttemptedIncidentId = undefined;
+    savedEvidenceIncidentId = undefined;
+    savedEvidenceRecordingId = undefined;
+    savedEvidenceCount = 0;
+    verifyEvidenceButton.hidden = true;
+    startRecordingButton.hidden = true;
+    startRecordingButton.disabled = true;
+    setEvidenceStatus("Recording starts automatically when the alert is sent.");
     if (!silent) {
       incidentStatus.textContent = "Alert queued. Location is being requested.";
       riskAssessment.textContent = "Risk assessment is processing.";
@@ -749,8 +864,10 @@ async function cancelIncident() {
     }
     currentIncidentId = undefined;
     currentIncidentEnded = false;
+    finishAutomaticRecording();
+    startRecordingButton.hidden = true;
     startRecordingButton.disabled = true;
-    setEvidenceStatus("Start an incident to record evidence.");
+    setEvidenceStatus("Audio recording did not start because the alert was cancelled.");
     incidentStatus.textContent = "Alert cancelled. No contact was notified.";
     riskAssessment.textContent = "";
     setStatus("Calculation complete.");
@@ -971,9 +1088,16 @@ document.addEventListener("visibilitychange", () => shakeDetector?.reset());
 startTimerButton.addEventListener("click", () => void startCheckInTimer());
 confirmTimerButton.addEventListener("click", () => void confirmCheckInTimer());
 cancelTimerButton.addEventListener("click", () => void cancelCheckInTimer());
-startRecordingButton.addEventListener("click", () => void startEvidenceRecording());
-stopRecordingButton.addEventListener("click", finishEvidenceRecording);
-retryEvidenceButton.addEventListener("click", () => void uploadPendingEvidence());
+startRecordingButton.addEventListener("click", () => {
+  recordingAttemptedIncidentId = undefined;
+  if (currentIncidentId) {
+    void startAutomaticRecording(currentIncidentId);
+  }
+});
+retryEvidenceButton.addEventListener("click", () => {
+  window.clearTimeout(evidenceRetryTimeout);
+  void uploadPendingEvidence();
+});
 verifyEvidenceButton.addEventListener("click", () => void verifySavedEvidence());
 
 closeIncidentButton.addEventListener("click", async () => {
@@ -1001,12 +1125,28 @@ closeIncidentButton.addEventListener("click", async () => {
 });
 
 window.setInterval(() => {
-  if (currentIncidentId && demoToken) {
+  if (currentIncidentId && demoToken && !currentIncidentEnded) {
     void refreshIncident(currentIncidentId, demoToken).catch((error) => {
       console.error("Incident status could not be refreshed.", error);
     });
   }
-}, 10000);
+}, 1000);
+
+window.setInterval(() => {
+  if (
+    currentCheckInTimer?.status === "active" &&
+    new Date(currentCheckInTimer.deadline).getTime() <= Date.now()
+  ) {
+    void refreshCheckInTimer().catch((error) => {
+      setTimerStatus(
+        error instanceof Error
+          ? error.message
+          : "The check-in timer could not be refreshed.",
+        true,
+      );
+    });
+  }
+}, 2000);
 
 window.setInterval(() => {
   if (currentCheckInTimer?.status === "active") {

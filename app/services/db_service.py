@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
 from typing import Any, Literal
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
 from postgrest.exceptions import APIError
@@ -71,7 +71,7 @@ _demo_check_in_timer: dict[str, Any] = {
     "incident_id": None,
     "events": [],
 }
-_demo_evidence: dict[UUID, tuple[EvidenceReceipt, bytes]] = {}
+_demo_evidence: dict[tuple[UUID, UUID], tuple[EvidenceReceipt, bytes]] = {}
 _demo_state_lock = Lock()
 
 
@@ -97,6 +97,7 @@ def _client() -> Client | None:
 def _evidence_receipt(row: dict[str, Any]) -> EvidenceReceipt:
     return EvidenceReceipt(
         incident_id=UUID(str(row["incident_id"])),
+        recording_id=UUID(str(row["recording_id"])),
         fingerprint=row["fingerprint"],
         status=row["status"],
         content_type=row["content_type"],
@@ -110,15 +111,20 @@ def store_incident_evidence(
     contents: bytes,
     fingerprint: str,
     content_type: str,
+    recording_id: UUID | None = None,
 ) -> EvidenceReceipt:
     client = _client()
     now = datetime.now(timezone.utc)
+    recording_id = recording_id or uuid5(
+        NAMESPACE_URL, f"{incident_id}:{fingerprint}"
+    )
     extension = _EVIDENCE_EXTENSIONS[content_type]
-    storage_path = f"{incident_id}/recording.{extension}"
+    storage_path = f"{incident_id}/{recording_id}.{extension}"
 
     if client is None:
+        evidence_key = (incident_id, recording_id)
         with _demo_state_lock:
-            existing = _demo_evidence.get(incident_id)
+            existing = _demo_evidence.get(evidence_key)
             if existing is not None:
                 receipt, _ = existing
                 if not hmac.compare_digest(receipt.fingerprint, fingerprint):
@@ -128,22 +134,25 @@ def store_incident_evidence(
                 return receipt.model_copy(deep=True)
             receipt = EvidenceReceipt(
                 incident_id=incident_id,
+                recording_id=recording_id,
                 fingerprint=fingerprint,
                 status="saved",
                 content_type=content_type,
                 byte_size=len(contents),
                 uploaded_at=now,
             )
-            _demo_evidence[incident_id] = (receipt, contents)
+            _demo_evidence[evidence_key] = (receipt, contents)
             return receipt.model_copy(deep=True)
 
     try:
         evidence_query = (
             client.table("incident_evidence")
             .select(
-                "incident_id,fingerprint,content_type,byte_size,status,uploaded_at"
+                "incident_id,recording_id,fingerprint,content_type,byte_size,"
+                "status,uploaded_at"
             )
             .eq("incident_id", str(incident_id))
+            .eq("recording_id", str(recording_id))
             .limit(1)
             .execute()
         )
@@ -152,6 +161,7 @@ def store_incident_evidence(
             client.table("incident_evidence").upsert(
                 {
                     "incident_id": str(incident_id),
+                    "recording_id": str(recording_id),
                     "fingerprint": fingerprint,
                     "content_type": content_type,
                     "byte_size": len(contents),
@@ -159,16 +169,17 @@ def store_incident_evidence(
                     "status": "pending",
                     "uploaded_at": None,
                 },
-                on_conflict="incident_id",
+                on_conflict="recording_id",
                 ignore_duplicates=True,
             ).execute()
             evidence_query = (
                 client.table("incident_evidence")
                 .select(
-                    "incident_id,fingerprint,content_type,byte_size,status,"
-                    "uploaded_at,storage_path"
+                    "incident_id,recording_id,fingerprint,content_type,"
+                    "byte_size,status,uploaded_at,storage_path"
                 )
                 .eq("incident_id", str(incident_id))
+                .eq("recording_id", str(recording_id))
                 .limit(1)
                 .execute()
             )
@@ -196,9 +207,11 @@ def store_incident_evidence(
             client.table("incident_evidence")
             .update({"status": "saved", "uploaded_at": upload_time.isoformat()})
             .eq("incident_id", str(incident_id))
+            .eq("recording_id", str(recording_id))
             .eq("fingerprint", fingerprint)
             .select(
-                "incident_id,fingerprint,content_type,byte_size,status,uploaded_at"
+                "incident_id,recording_id,fingerprint,content_type,byte_size,"
+                "status,uploaded_at"
             )
             .execute()
         )
@@ -212,11 +225,23 @@ def store_incident_evidence(
 
 def verify_incident_evidence(
     incident_id: UUID,
+    recording_id: UUID | None = None,
 ) -> EvidenceVerification | None:
     client = _client()
     if client is None:
         with _demo_state_lock:
-            evidence = _demo_evidence.get(incident_id)
+            if recording_id is None:
+                evidence = next(
+                    (
+                        entry
+                        for (saved_incident_id, _), entry
+                        in reversed(list(_demo_evidence.items()))
+                        if saved_incident_id == incident_id
+                    ),
+                    None,
+                )
+            else:
+                evidence = _demo_evidence.get((incident_id, recording_id))
             if evidence is None:
                 return None
             receipt, contents = evidence
@@ -226,12 +251,17 @@ def verify_incident_evidence(
                 client.table("incident_evidence")
                 .select(
                     "incident_id,fingerprint,content_type,byte_size,status,"
-                    "uploaded_at,storage_path"
+                    "recording_id,uploaded_at,storage_path"
                 )
                 .eq("incident_id", str(incident_id))
-                .limit(1)
-                .execute()
             )
+            if recording_id is not None:
+                result = result.eq("recording_id", str(recording_id))
+            else:
+                result = result.eq("status", "saved").order(
+                    "uploaded_at", desc=True
+                )
+            result = result.limit(1).execute()
             rows: list[dict[str, Any]] = result.data
             if not rows:
                 return None
@@ -248,6 +278,7 @@ def verify_incident_evidence(
     actual_fingerprint = hashlib.sha256(contents).hexdigest()
     return EvidenceVerification(
         incident_id=incident_id,
+        recording_id=receipt.recording_id,
         fingerprint=receipt.fingerprint,
         result=(
             "unchanged"

@@ -231,20 +231,23 @@ reported zero processed items.
 ### Milestone 10 — 60-second audio and tamper check (1.5 hours)
 
 - **Tasks**
-  - [x] Record at most 60 seconds, stop automatically at the limit, and compute
-    a SHA-256 fingerprint before upload.
-  - [x] Upload the recording and fingerprint to private Supabase
-    Storage/database records; provide a verification action that recomputes
-    the fingerprint and reports unchanged or altered.
-  - [x] Keep a failed upload on the phone and retry while the app is open; show
+  - [x] Start recording automatically when the alert is sent; stop only when
+    the incident is closed or cancelled.
+  - [x] Save each recording as a separate segment at 60 seconds, upload the
+    final partial segment on closure, and compute a SHA-256 fingerprint per
+    segment before upload.
+  - [x] Store segments and fingerprints as separate private Supabase
+    Storage/database records; provide verification for an individual recording.
+  - [x] Keep a failed upload in page memory and retry while the app is open; show
     explicit permission, upload, and verification errors.
 - **Estimate:** 1.5 hours.
-- **Done when:** an uploaded recording can be verified as unchanged, a
-  modified recording is reported as altered, and an interrupted upload is
-  not reported as saved.
-- **Tests:** mocked microphone/storage flows, 60-second limit, permission
-  denial, retry without duplicate evidence, matching/mismatching fingerprints,
-  and contact access restrictions.
+- **Done when:** each segment is stored independently, an uploaded segment can
+  be verified as unchanged, a modified segment is reported as altered, and an
+  interrupted upload is not reported as saved.
+- **Tests:** mocked microphone/storage flows, automatic start after dispatch,
+  60-second segmentation and stop on closure, permission denial, retry without
+  duplicate evidence, matching/mismatching fingerprints, and contact access
+  restrictions.
 - **Manual setup:** apply the evidence SQL, which creates the private
   Supabase Storage bucket and evidence table; configure HTTPS on the deployed
   app and test microphone permission on the demo phone. The service-role key
@@ -252,20 +255,22 @@ reported zero processed items.
 - **Design assumption:** no recording/evidence screenshot exists in
   `docs/design/`; use the existing settings panel and status styles, and
   assume browser permission indicators remain visible.
-- **Current code status:** Settings record up to 60 seconds, upload a
-  client-computed SHA-256 fingerprint to private Supabase Storage, and retain
-  failed uploads for retry while the page remains open. The authenticated
-  verification endpoint re-downloads the recording and compares its hash.
-  The sample-data fallback keeps audio process-local. Contacts have no
-  evidence endpoint. The updated SQL still needs to be applied to the deployed
-  Supabase project, and microphone permission must be tested on the demo phone.
-- **Validation:** The full local pytest suite passes. Focused tests cover
-  user-only upload access, rejected media types and mismatched fingerprints,
-  retry idempotency, mocked private storage, and detection of altered bytes.
-  A local browser check with mocked microphone/storage behavior exercised
-  permission denial, automatic stop at the 60-second timeout, failed-upload
-  retry, and verification. Real microphone permission still needs a manual
-  phone check.
+- **Current code status:** Once the persisted incident leaves `queued`, the
+  open calculator page requests microphone access and records separate
+  60-second segments, uploading each with its own fingerprint and recording ID.
+  It records a final partial segment when the incident is closed by the user
+  or a contact. The page polls incident status to detect dispatch and remote
+  closure. Failed uploads remain queued in page memory for retry while the page
+  is open. The authenticated verification endpoint re-downloads an individual
+  recording and compares its hash. The sample-data fallback keeps audio
+  process-local. Contacts have no evidence endpoint. The updated SQL still
+  needs to be applied to the deployed Supabase project, and microphone
+  permission must be tested on the demo phone.
+- **Validation:** Focused tests cover user-only upload access, distinct
+  recordings per incident, idempotent retries, mocked private storage, and
+  detection of altered bytes. JavaScript syntax and Python tests pass. Browser
+  permission, real microphone capture, and behavior when the phone locks still
+  need a manual phone check.
 
 ### Milestone 11 — Location updates and offline alert queue (2 hours)
 

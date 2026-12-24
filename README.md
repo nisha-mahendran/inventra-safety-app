@@ -141,23 +141,28 @@ processor is not automatic.
 
 ### Audio evidence
 
-Open Settings during an incident and choose **Record up to 60 seconds**.
-Recording stops automatically at 60 seconds or when stopped manually. The
-browser computes a SHA-256 fingerprint before upload; the backend checks it,
-stores the recording in the private `incident-evidence` Supabase Storage
-bucket, and saves its fingerprint and metadata in the database. **Verify
-recording** downloads the private object on the backend, recomputes its hash,
-and reports whether it is unchanged or altered. Contact links do not grant
-access to recordings.
+When the alert is sent, the open calculator page automatically requests
+microphone access and records separate 60-second audio segments until the
+incident is closed as safe by the user or an authorized contact. It uploads
+each segment, plus the final partial segment on closure, to the private
+`incident-evidence` Supabase Storage bucket. The browser computes a separate
+SHA-256 fingerprint for each segment; the backend checks and stores each
+fingerprint with its recording ID and metadata. **Verify latest recording**
+downloads that private object on the backend, recomputes its hash, and reports
+whether it is unchanged or altered. Contact links do not grant access to
+recordings.
 
 Apply the updated [`supabase/schema.sql`](./supabase/schema.sql) to create the
 private bucket and evidence table. Uploads are limited to 25 MB. On a local
 demo without Supabase, evidence is held in process memory only. If upload
-fails, the page keeps the recording
-available for retry while it remains open; it is not reported as saved until
-the backend confirms storage. Use HTTPS (localhost is also a secure browser
-context) and grant microphone access on the demo phone. Browser permission
-indicators may be visible, and a closed page cannot retry an unsaved recording.
+fails, the page keeps segments available for retry while it remains open; a
+segment is not reported as saved until the backend confirms storage. Use HTTPS
+(localhost is also a secure browser context) and grant microphone access on
+the demo phone. Browser permission indicators may be visible. This web app
+cannot record while closed, and a locked phone or browser may suspend
+recording; keep the page open and test on the demo phone. Apply the updated
+[`supabase/schema.sql`](./supabase/schema.sql) before enabling deployed
+segmented recordings.
 
 To enable Gemini, provide a server-side API key. The risk-assessment input
 allows only timer events, location, and button presses. **A location snapshot
